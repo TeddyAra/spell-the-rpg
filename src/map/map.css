@@ -885,9 +885,10 @@ body.is-dm .player-only {
     padding: 6px 10px;
 }
 
+/* Two rows: the colours, and the eraser last */
 #colorSwatches {
-    display: flex;
-    align-items: center;
+    display: grid;
+    grid-template-columns: repeat(6, auto);
     gap: 6px;
 }
 
@@ -1484,11 +1485,11 @@ body.panel-open #playersPanel {
     font-size: 14px;
 }
 
-#rehostButton {
-    width: 100%;
+/* One column, so both buttons are as wide as the widest */
+#hostButtons {
+    display: grid;
 
-    margin-top: 10px;
-    padding: 9px 16px;
+    margin-bottom: 16px;
 }
 
 #joinForm {

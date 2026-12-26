@@ -5,7 +5,10 @@
  *          Players can only erase their own; the DM can erase everything.
  */
 
-export const DRAW_COLORS = ["#ffffff", "#e5484d", "#f5c542", "#4fbf73", "#34baeb"];
+export const DRAW_COLORS = [
+    "#ffffff", "#9aa0ae", "#a9744f", "#e5484d", "#f58a3c", "#f5c542",
+    "#4fbf73", "#2fc7b5", "#34baeb", "#9d7cff", "#f27cc4"
+];
 
 const MAX_WIDTH = 200;
 const MAX_POINTS = 20000;
