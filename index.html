@@ -5,6 +5,9 @@
         <meta name="viewport" content="width=device-width, initial-scale=1.0">
         <title>Spell: The RPG</title>
         <link rel="icon" type="image/x-icon" href="./imgs/favicon.ico">
+        <link rel="preconnect" href="https://fonts.googleapis.com">
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+        <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Roboto:wght@400;500;700&family=Roboto+Condensed:wght@700&display=swap">
         <link rel="stylesheet" href="./src/style.css">
     </head>
 
@@ -14,17 +17,30 @@
             MAIN SCREEN
         ===================================================== -->
         <div id="mainScreen">
-            <button id="characterButton" class="icon-button" aria-label="Open character settings" title="Character settings">
-                <img src="./imgs/person.png" alt="">
-            </button>
+            <div id="topButtons">
+                <button id="characterButton" class="icon-button" aria-label="Open character settings" title="Character settings">
+                    <img src="./imgs/person.png" alt="">
+                </button>
 
-            <button id="inventoryButton" class="icon-button" aria-label="Open inventory" title="Inventory">
-                <img src="./imgs/backpack.png" alt="">
-            </button>
+                <button id="inventoryButton" class="icon-button" aria-label="Open inventory" title="Inventory">
+                    <img src="./imgs/backpack.png" alt="">
+                </button>
 
-            <button id="mapButton" class="icon-button" aria-label="Open the shared map" title="Map (play together)">
-                <img src="./imgs/map.png" alt="">
-            </button>
+                <button id="mapButton" class="icon-button" aria-label="Open the shared map" title="Map (play together)">
+                    <img src="./imgs/map.png" alt="">
+                </button>
+
+                <button id="diceSettingsButton" class="icon-button" aria-label="Open dice settings" title="Dice settings">
+                    <svg viewBox="0 0 24 24" aria-hidden="true">
+                        <rect x="3.5" y="3.5" width="17" height="17" rx="3.5" />
+                        <circle cx="8.5" cy="8.5" r="1.3" class="pip" />
+                        <circle cx="15.5" cy="8.5" r="1.3" class="pip" />
+                        <circle cx="12" cy="12" r="1.3" class="pip" />
+                        <circle cx="8.5" cy="15.5" r="1.3" class="pip" />
+                        <circle cx="15.5" cy="15.5" r="1.3" class="pip" />
+                    </svg>
+                </button>
+            </div>
 
             <div id="spellControl" class="roll-button hidden">
                 <div>
@@ -50,6 +66,27 @@
                         <span id="tempHPDisplay"></span>
                     </span>
                 </button>
+
+                <!-- At 0 HP (see deathSaves.js) -->
+                <div id="deathSaves" class="hidden" aria-label="Death saves">
+                    <div class="death-saves-header">
+                        <span>Death saves</span>
+                        <span id="deathSaveStatus"></span>
+                        <button id="resetDeathSaves" type="button" title="Clear all death saves">Reset</button>
+                    </div>
+
+                    <div class="death-save-row">
+                        <span>Successes</span>
+                        <div class="death-save-boxes" data-kind="successes"></div>
+                    </div>
+
+                    <div class="death-save-row">
+                        <span>Failures</span>
+                        <div class="death-save-boxes" data-kind="failures"></div>
+                    </div>
+
+                    <button id="rollDeathSave" class="primary" title="d20: 10 or higher succeeds, 1 is two failures, 20 gets you back up">Roll death save</button>
+                </div>
 
                 <div class="two-column">
                     <button id="acButton" class="roll-button" disabled>
@@ -594,54 +631,30 @@
             <div class="modal" role="dialog" aria-modal="true" aria-labelledby="tileCountTitle">
                 <h2 id="tileCountTitle">Get Tiles</h2>
 
-                <hr class="roll-divider">
+                <!-- Random tiles and chosen letters are drawn together (see tiles.js) -->
+                <section class="tile-section">
+                    <h3>Random tiles</h3>
 
-                <div class="modal-element">
-                    <label for="tileCountInput">
-                        Amount
-                    </label>
+                    <div class="modal-element">
+                        <label for="tileCountInput">Amount</label>
+                        <input class="modal-input" id="tileCountInput" type="number" min="0" step="1" value="0">
+                    </div>
+                </section>
 
-                    <input class="modal-input" id="tileCountInput" type="number" min="1" step="1" value="1">
-                </div>
+                <section class="tile-section">
+                    <div class="settings-heading">
+                        <h3>Specific letters</h3>
+                        <button id="clearLetterChoice" type="button">Clear</button>
+                    </div>
 
-                <div id="tileSelectionGrid" aria-label="Choose specific tiles">
-                    <label><input type="checkbox" value="A"><span>A</span></label>
-                    <label><input type="checkbox" value="B"><span>B</span></label>
-                    <label><input type="checkbox" value="C"><span>C</span></label>
-                    <label><input type="checkbox" value="D"><span>D</span></label>
-                    <label><input type="checkbox" value="E"><span>E</span></label>
-                    <label><input type="checkbox" value="F"><span>F</span></label>
-                    <label><input type="checkbox" value="G"><span>G</span></label>
-                    <label><input type="checkbox" value="H"><span>H</span></label>
-                    <label><input type="checkbox" value="I"><span>I</span></label>
-                    <label><input type="checkbox" value="J"><span>J</span></label>
-                    <label><input type="checkbox" value="K"><span>K</span></label>
-                    <label><input type="checkbox" value="L"><span>L</span></label>
-                    <label><input type="checkbox" value="M"><span>M</span></label>
-                    <label><input type="checkbox" value="N"><span>N</span></label>
-                    <label><input type="checkbox" value="O"><span>O</span></label>
-                    <label><input type="checkbox" value="P"><span>P</span></label>
-                    <label><input type="checkbox" value="Q"><span>Q</span></label>
-                    <label><input type="checkbox" value="R"><span>R</span></label>
-                    <label><input type="checkbox" value="S"><span>S</span></label>
-                    <label><input type="checkbox" value="T"><span>T</span></label>
-                    <label><input type="checkbox" value="U"><span>U</span></label>
-                    <label><input type="checkbox" value="V"><span>V</span></label>
-                    <label><input type="checkbox" value="W"><span>W</span></label>
-                    <label><input type="checkbox" value="X"><span>X</span></label>
-                    <label><input type="checkbox" value="Y"><span>Y</span></label>
-                    <label><input type="checkbox" value="Z"><span>Z</span></label>
-                    <label><input type="checkbox" value="_"><span>_</span></label>
-                </div>
+                    <p class="settings-note">Click a letter (or type it) to add one. Right-click it or press − to take one away.</p>
+
+                    <div id="tileSelectionGrid" aria-label="Choose specific letters"></div>
+                </section>
 
                 <div id="tileCountActions" class="button-pair">
-                    <button id="getTiles" class="primary">
-                        Get tiles
-                    </button>
-
-                    <button id="cancelTiles" class="danger">
-                        Cancel
-                    </button>
+                    <button id="getTiles" class="primary">Get tiles</button>
+                    <button id="cancelTiles" class="danger">Cancel</button>
                 </div>
             </div>
         </div>
@@ -769,6 +782,44 @@
 
                 <div class="actions">
                     <button id="closeInfoResult">Close</button>
+                </div>
+            </div>
+        </div>
+
+        <!-- =====================================================
+            DICE SETTINGS OVERLAY (see diceSettings.js)
+        ===================================================== -->
+        <div id="diceSettingsOverlay" class="overlay hidden">
+            <div class="modal" role="dialog" aria-modal="true" aria-labelledby="diceSettingsTitle">
+                <h2 id="diceSettingsTitle">Dice</h2>
+
+                <hr class="roll-divider">
+
+                <div class="dice-color-row">
+                    <span>Dice</span>
+                    <div id="diceColorPicker"></div>
+                </div>
+
+                <label class="dice-two-tone">
+                    <input id="diceTwoTone" type="checkbox">
+                    <span>Two-tone: swirl a second colour through it</span>
+                </label>
+
+                <div id="diceColor2Row" class="dice-color-row hidden">
+                    <span>Second colour</span>
+                    <div id="diceColor2Picker"></div>
+                </div>
+
+                <div class="dice-color-row">
+                    <span>Numbers</span>
+                    <div id="diceLabelColorPicker"></div>
+                </div>
+
+                <div id="diceFinishes" class="dice-finishes"></div>
+
+                <div class="actions">
+                    <button id="testDiceButton" class="primary">Test roll</button>
+                    <button id="closeDiceSettings">Close</button>
                 </div>
             </div>
         </div>

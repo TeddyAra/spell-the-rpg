@@ -46,7 +46,10 @@ export const state = {
     inventory: [],
 
     // Players name the Passion school themselves
-    passionName: ""
+    passionName: "",
+
+    // At 0 HP (see deathSaves.js)
+    deathSaves: { successes: 0, failures: 0 }
 };
 
 const capitalize = text => text.charAt(0).toUpperCase() + text.slice(1);
@@ -147,6 +150,16 @@ export function loadState() {
         state.inventory = Array.isArray(state.inventory)
             ? state.inventory.filter(item => ITEM_TYPES[item?.code])
             : [];
+
+        state.deathSaves = {
+            successes: clamp(Number(state.deathSaves?.successes) || 0, 0, 3),
+            failures: clamp(Number(state.deathSaves?.failures) || 0, 0, 3)
+        };
+
+
+        // Histories kept by an earlier version
+        delete state.healthLog;
+        delete state.spellLog;
     } catch (error) {
         console.error("Failed to load saved state:", error);
     }

@@ -1,7 +1,7 @@
 import { $, show, hide, element } from "../dom.js";
 import { openWindow } from "./windows.js";
 import { parseNotesFile, renderNote } from "./noteFormat.js";
-import { loadStoredNotes, storeNotes } from "./mapStore.js";
+import { loadStoredNotes, storeNotes } from "./noteStore.js";
 
 /*
  * Notes on the map page:

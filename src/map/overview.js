@@ -3,15 +3,18 @@ import { MAGIC_SCHOOLS } from "../state.js";
 import { tokenColor } from "./mapView.js";
 
 /*
- * The initiative list: players and enemies in turn order, each with an
- * initiative number. Clicking a name shows that token on the map.
+ * The initiative list: players, enemies, and allies and events ("others") in
+ * turn order, each with an initiative number. Clicking a name shows that token
+ * on the map.
  *
- * The DM can drag entries into order, set initiative numbers, rename enemies,
- * track enemy health, and sees every player's full character. Players see
- * names, initiative numbers and players' health only.
+ * The DM can drag entries into order, set initiative numbers, rename enemies
+ * and others, track their health, and sees every player's full character and
+ * whose turn it is. Players see names, initiative numbers and players' health only.
  *
- * entry: { key, kind: "player" | "enemy", id, name, initiative,
- *          player: online, summary     enemy (DM only): hp, maxHp }
+ * entry: { key, kind: "player" | "enemy" | "other", id, name, initiative, current (DM),
+ *          player: online, summary
+ *          enemy (DM only): hp, maxHp, saved (as a template)
+ *          other: type ("ally" | "event"); DM only: hp, maxHp (null: no health), hasToken, hidden }
  */
 
 const playerList = $("playerList");
@@ -34,6 +37,16 @@ function section(title, content) {
 
 function chip(text, className = "") {
     return element("span", `overview-chip ${className}`.trim(), text);
+}
+
+function iconButton(text, title, onClick) {
+    const button = element("button", "entry-icon-button", text);
+
+    button.title = title;
+    button.setAttribute("aria-label", title);
+    button.addEventListener("click", onClick);
+
+    return button;
 }
 
 function healthBar(hp, maxHp, tempHp = 0) {
@@ -88,8 +101,37 @@ function spellingSection(spelling) {
     return section("Spelling", content);
 }
 
+/* At 0 HP: three boxes for successes and three for failures, like on the character sheet. */
+function deathSavesSection(saves) {
+    const content = element("div", "overview-death-saves");
+
+    const marks = (count, symbol, className) => {
+        const row = element("span", `death-save-marks ${className}`);
+
+        for (let i = 0; i < 3; i++) {
+            row.append(element("span", i < count ? "filled" : "", i < count ? symbol : "○"));
+        }
+
+        return row;
+    };
+
+    content.append(marks(saves.successes, "✓", "successes"), marks(saves.failures, "✗", "failures"));
+
+    if (saves.failures >= 3) {
+        content.append(chip("Dead", "danger"));
+    } else if (saves.successes >= 3) {
+        content.append(chip("Stable", "active"));
+    }
+
+    return section("Death saves", content);
+}
+
 function playerDetails(summary) {
     const details = element("div", "entry-details");
+
+    if (summary.deathSaves) {
+        details.append(deathSavesSection(summary.deathSaves));
+    }
 
     if (summary.spelling) {
         details.append(spellingSection(summary.spelling));
@@ -150,11 +192,11 @@ function playerDetails(summary) {
 
 /*
  * =========================================================
- * ENEMY HEALTH (DM)
+ * HEALTH OF ENEMIES AND OTHERS (DM)
  * =========================================================
  */
 
-function enemyHealth(entry, handlers) {
+function healthControls(entry, handlers) {
     const wrapper = element("div", "entry-details enemy-health");
     const controls = element("div", "enemy-hp-controls");
 
@@ -168,7 +210,7 @@ function enemyHealth(entry, handlers) {
         const value = parseInt(amount.value, 10);
 
         if (!Number.isNaN(value)) {
-            handlers.enemyHealth(entry.id, sign * Math.abs(value));
+            handlers.health(entry.key, sign * Math.abs(value));
         }
     };
 
@@ -179,7 +221,7 @@ function enemyHealth(entry, handlers) {
         const value = parseInt(max.value, 10);
 
         if (!Number.isNaN(value)) {
-            handlers.enemyMaxHealth(entry.id, Math.max(1, value));
+            handlers.maxHealth(entry.key, Math.max(1, value));
         }
     });
 
@@ -188,6 +230,60 @@ function enemyHealth(entry, handlers) {
     wrapper.append(healthBar(entry.hp, entry.maxHp), controls);
 
     return wrapper;
+}
+
+/*
+ * DM: an event's token, whether players see it, and removing it. Allies are like
+ * enemies (the × on their token removes them); only one without a token gets buttons.
+ */
+function otherControls(entry, handlers) {
+    const row = element("div", "entry-details other-controls");
+
+    if (entry.type === "ally") {
+        if (entry.hasToken) {
+            return null;
+        }
+
+        const place = element("button", "", "Place token");
+        const remove = element("button", "danger", "Remove");
+
+        place.title = "Click a square on the map to put a token there";
+        place.addEventListener("click", () => handlers.toggleToken(entry.id));
+        remove.title = "Remove from the initiative list";
+        remove.addEventListener("click", () => handlers.removeOther(entry.id));
+        row.append(place, remove);
+
+        return row;
+    }
+
+    const token = element("button", "", entry.hasToken ? "Remove token" : "Place token");
+
+    token.title = entry.hasToken ? "Take the token off the map" : "Click a square on the map to put a token there";
+    token.addEventListener("click", () => handlers.toggleToken(entry.id));
+
+    const visibility = element("button", entry.hidden ? "" : "primary", entry.hidden ? "Hidden" : "Shown");
+
+    visibility.title = entry.hidden
+        ? "Players can't see this. Click to show it to them."
+        : "Players can see this (and its token). Click to hide it.";
+    visibility.addEventListener("click", () => handlers.toggleHidden(entry.id));
+
+    const remove = element("button", "danger", "Remove");
+
+    remove.title = "Remove from the initiative list";
+    remove.addEventListener("click", () => handlers.removeOther(entry.id));
+
+    row.append(token, visibility, remove);
+
+    if (entry.maxHp === null || entry.maxHp === undefined) {
+        const addHealth = element("button", "", "Add HP");
+
+        addHealth.title = "Track health for this entry";
+        addHealth.addEventListener("click", () => handlers.maxHealth(entry.key, 10));
+        row.append(addHealth);
+    }
+
+    return row;
 }
 
 /*
@@ -251,17 +347,12 @@ function nameControl(entry, isDM, handlers) {
     name.title = "Show on the map";
     name.addEventListener("click", () => handlers.select(entry.key));
 
-    if (!(isDM && entry.kind === "enemy")) {
+    if (!isDM || entry.kind === "player") {
         return [name];
     }
 
-    // DM: rename an enemy
-    const rename = element("button", "entry-icon-button", "✎");
-
-    rename.title = "Rename";
-    rename.setAttribute("aria-label", `Rename ${entry.name}`);
-
-    rename.addEventListener("click", () => {
+    // DM: rename an enemy, ally or event
+    const rename = iconButton("✎", `Rename ${entry.name}`, () => {
         const input = element("input", "modal-input name-input");
 
         input.value = entry.name;
@@ -284,7 +375,7 @@ function nameControl(entry, isDM, handlers) {
 
             if (save && newName && newName !== entry.name) {
                 name.textContent = newName;
-                handlers.renameEnemy(entry.id, newName);
+                handlers.rename(entry.key, newName);
             }
         };
 
@@ -313,6 +404,12 @@ function renderEntry(entry, myId, isDM, handlers) {
     card.dataset.key = entry.key;
     card.classList.toggle("offline", entry.kind === "player" && !entry.online);
     card.classList.toggle("collapsed", collapsed.has(entry.key));
+    card.classList.toggle("current-turn", Boolean(entry.current));
+    card.classList.toggle("secret", Boolean(entry.hidden));
+
+    if (entry.kind === "other") {
+        card.dataset.type = entry.type;
+    }
 
     if (isDM) {
         const handle = element("span", "drag-handle", "⋮⋮");
@@ -351,6 +448,20 @@ function renderEntry(entry, myId, isDM, handlers) {
         header.append(chip("Offline"));
     }
 
+    if (entry.kind === "other" && entry.type === "event") {
+        header.append(chip("Event"));
+    }
+
+    // DM: save an enemy as a template for placing more like it (filled in once saved)
+    if (isDM && entry.kind === "enemy") {
+        const star = entry.saved
+            ? iconButton("★", "Saved as an enemy template. Click to delete the template.", () => handlers.toggleTemplate(entry.id))
+            : iconButton("☆", "Save as an enemy template (name and max HP)", () => handlers.toggleTemplate(entry.id));
+
+        star.classList.toggle("saved-template", Boolean(entry.saved));
+        header.append(star);
+    }
+
     // DM: fold a player's details away
     if (isDM && entry.kind === "player" && entry.summary) {
         const toggle = element("button", "entry-icon-button details-toggle", "▾");
@@ -381,8 +492,18 @@ function renderEntry(entry, myId, isDM, handlers) {
         } else {
             card.append(element("p", "result-label", "No character sheet yet."));
         }
+    } else if (isDM && entry.kind === "enemy") {
+        card.append(healthControls(entry, handlers));
     } else if (isDM) {
-        card.append(enemyHealth(entry, handlers));
+        if (entry.maxHp) {
+            card.append(healthControls(entry, handlers));
+        }
+
+        const controls = otherControls(entry, handlers);
+
+        if (controls) {
+            card.append(controls);
+        }
     }
 
     return card;
@@ -398,7 +519,8 @@ let pendingRender = null;
 
 /*
  * handlers: { select(key), reorder(key, targetKey, after), setInitiative(key, value),
- *             renameEnemy(id, name), enemyHealth(id, change), enemyMaxHealth(id, value) }
+ *             rename(key, name), health(key, change), maxHealth(key, value), toggleTemplate(enemyId),
+ *             toggleToken(otherId), toggleHidden(otherId), removeOther(otherId) }
  */
 export function renderOverview(entries, myId, isDM, handlers) {
     // Don't throw away what the DM is typing: redraw once they're done
@@ -413,6 +535,9 @@ export function renderOverview(entries, myId, isDM, handlers) {
     playerList.replaceChildren(...entries.map(entry => renderEntry(entry, myId, isDM, handlers)));
 
     $("playerListEmpty").classList.toggle("hidden", entries.length > 0);
+
+    // Keep whoever's turn it is in sight
+    playerList.querySelector(".current-turn")?.scrollIntoView({ block: "nearest" });
 }
 
 playerList.addEventListener("focusout", () => {

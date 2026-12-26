@@ -5,6 +5,9 @@
         <meta name="viewport" content="width=device-width, initial-scale=1.0">
         <title>Spell: The RPG · Map</title>
         <link rel="icon" type="image/x-icon" href="./imgs/favicon.ico">
+        <link rel="preconnect" href="https://fonts.googleapis.com">
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+        <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Roboto:wght@400;500;700&family=Roboto+Condensed:wght@700&display=swap">
         <link rel="stylesheet" href="./src/style.css">
         <link rel="stylesheet" href="./src/map/map.css">
     </head>
@@ -12,27 +15,22 @@
     <body class="panel-open">
 
         <!-- =====================================================
-            MAP
+            BOARD
         ===================================================== -->
         <div id="mapViewport">
             <div id="mapWorld">
-                <!-- DM: the whole map. Players: only the revealed parts the DM sends them -->
-                <div id="mapLayer"></div>
-                <!-- DM: dims the squares players can't see -->
-                <canvas id="fogCanvas" width="0" height="0"></canvas>
                 <svg id="gridLayer" width="1" height="1" aria-hidden="true"><path id="gridPath" /></svg>
-                <!-- The DM's drawings -->
+                <!-- Everyone's drawings -->
                 <svg id="drawLayer" width="1" height="1" aria-hidden="true"></svg>
-                <!-- Doors (shown with the Doors button) -->
-                <svg id="doorLayer" width="1" height="1"></svg>
-                <div id="selectionBox" class="hidden"></div>
-                <!-- DM: an eye button on each door -->
-                <div id="doorHandles"></div>
+                <!-- Area templates (spell areas), and their sizes and × buttons while the Area tool is in use -->
+                <svg id="areaLayer" width="1" height="1" aria-hidden="true"></svg>
+                <div id="areaHandles"></div>
                 <!-- DM: shortcuts to notes (shown with the Notes button) -->
                 <div id="noteMarkers"></div>
                 <div id="tokenLayer"></div>
                 <svg id="rulerLayer" width="1" height="1" aria-hidden="true"></svg>
                 <div id="rulerLabel" class="hidden"></div>
+                <div id="pingLayer"></div>
             </div>
         </div>
 
@@ -44,24 +42,129 @@
         </div>
 
         <!-- =====================================================
-            NOTES (see notes.js)
+            TOOLS: a rail down the left. A tool's options open next to it.
         ===================================================== -->
-        <div id="sideButtons">
-            <button id="myNotesButton" class="side-button" title="Notes" aria-label="Notes">
-                <svg viewBox="0 0 24 24" aria-hidden="true">
-                    <path d="M6 3h9l4 4v14H6z" />
-                    <path d="M15 3v4h4M9 11h7M9 15h7M9 19h4" />
-                </svg>
+        <nav id="toolRail" aria-label="Tools">
+            <div id="toolRailButtons">
+                <div class="rail-group">
+                    <button class="rail-button" data-tool="" title="Move around and drag tokens (Esc)">
+                        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v18M3 12h18M9 6l3-3 3 3M9 18l3 3 3-3M6 9l-3 3 3 3M18 9l3 3-3 3" /></svg>
+                        <span>Move</span>
+                    </button>
+                    <button class="rail-button" data-tool="draw" title="Draw: lines everyone can see; the eraser is with the colours (D, eraser X)">
+                        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20l1-4.5L16 4.5 19.5 8 8.5 19z" /><path d="M14 7l3 3" /></svg>
+                        <span>Draw</span>
+                    </button>
+                    <button class="rail-button" data-tool="ruler" title="Ruler: measure distances, 1 square = 5 ft (M)">
+                        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 16.5L16.5 3 21 7.5 7.5 21z" /><path d="M7 12.5l2 2M10 9.5l2 2M13 6.5l2 2" /></svg>
+                        <span>Ruler</span>
+                    </button>
+                    <button class="rail-button" data-tool="ping" title="Ping: click a spot to point it out to everyone (P) · Alt+click works with any tool">
+                        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="2.3" class="filled" /><circle cx="12" cy="12" r="5.5" /><circle cx="12" cy="12" r="9" stroke-dasharray="2.5 2.5" /></svg>
+                        <span>Ping</span>
+                    </button>
+                    <!-- Players only: the DM has no token -->
+                    <button id="findMeButton" class="rail-button player-only" title="Find me: show my token (F)">
+                        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="7" /><circle cx="12" cy="12" r="2.3" class="filled" /><path d="M12 2v3M12 19v3M2 12h3M19 12h3" /></svg>
+                        <span>Find me</span>
+                    </button>
+                    <button class="rail-button dm-only" data-tool="area" title="Area: show a spell's circle, cone, line or square (A)">
+                        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5" stroke-dasharray="3 2.6" /><circle cx="12" cy="12" r="1.6" class="filled" /></svg>
+                        <span>Area</span>
+                    </button>
+                </div>
+
+                <!-- DM only -->
+                <div class="rail-group dm-only">
+                    <button class="rail-button" data-tool="enemy" title="Enemy: click a square to place one (E)">
+                        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3l2.5 6M19 3l-2.5 6" /><circle cx="12" cy="14" r="6.5" /><path d="M9.5 13.5h.01M14.5 13.5h.01M10 17.5h4" /></svg>
+                        <span>Enemy</span>
+                    </button>
+                    <button class="rail-button" data-tool="ally" title="Ally: click a square to place one (L)">
+                        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="8" r="3.5" /><path d="M3.5 20a6.5 6.5 0 0 1 13 0M19 8v6M16 11h6" /></svg>
+                        <span>Ally</span>
+                    </button>
+                    <button class="rail-button" data-tool="note" title="Note: click a spot to pin one of your notes there (N)">
+                        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 21s-6.5-5.8-6.5-11a6.5 6.5 0 0 1 13 0c0 5.2-6.5 11-6.5 11z" /><circle cx="12" cy="10" r="2.3" /></svg>
+                        <span>Note</span>
+                    </button>
+                </div>
+
+                <div class="rail-group">
+                    <button id="myNotesButton" class="rail-button" title="Your notes (only you can see them)">
+                        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3h9l4 4v14H6z" /><path d="M15 3v4h4M9 11h7M9 15h7M9 19h4" /></svg>
+                        <span>Notes</span>
+                    </button>
+                </div>
+
+                <div class="rail-group rail-history dm-only">
+                    <button id="undoButton" class="rail-button" title="Undo (Ctrl+Z)" aria-label="Undo" disabled>
+                        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 14L4 9l5-5" /><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11" /></svg>
+                    </button>
+                    <button id="redoButton" class="rail-button" title="Redo (Ctrl+Y)" aria-label="Redo" disabled>
+                        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 14l5-5-5-5" /><path d="M20 9H9.5a5.5 5.5 0 0 0 0 11H13" /></svg>
+                    </button>
+                </div>
+            </div>
+
+            <!-- Each tool's options, next to its button while it's in use -->
+            <div id="areaOptions" class="tool-options hidden">
+                <button data-shape="circle" title="Circle: drag out its radius">Circle</button>
+                <button data-shape="cone" title="Cone: drag out its length and direction">Cone</button>
+                <button data-shape="line" title="Line, 5 ft wide: drag out its length and direction">Line</button>
+                <button data-shape="square" title="Square: drag out its side">Square</button>
+                <button id="clearAreas" title="Remove every area">Clear all</button>
+            </div>
+
+            <div id="enemyOptions" class="tool-options hidden">
+                <select id="enemyTemplateSelect" class="modal-input" title="What to place: a plain enemy, or one of your templates (☆ in the initiative list saves one)"></select>
+                <button id="deleteTemplate" title="Delete this template" aria-label="Delete this template">×</button>
+            </div>
+
+            <div id="drawOptions" class="tool-options hidden">
+                <div id="colorSwatches"></div>
+                <button id="clearDrawings" title="Erase all drawings (players: all of your own)">Clear</button>
+            </div>
+        </nav>
+
+        <!-- What the current tool does -->
+        <div id="mapHint" class="map-hint">Hold Shift to snap to the grid</div>
+
+        <!-- =====================================================
+            VIEW AND PANELS: a small bar in the bottom left
+        ===================================================== -->
+        <div id="viewBar">
+            <button id="zoomOut" class="bar-button" title="Zoom out" aria-label="Zoom out">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5" /><path d="M15.5 15.5L21 21M7.5 10.5h6" /></svg>
+            </button>
+            <button id="zoomIn" class="bar-button" title="Zoom in" aria-label="Zoom in">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5" /><path d="M15.5 15.5L21 21M7.5 10.5h6M10.5 7.5v6" /></svg>
             </button>
 
-            <!-- DM only -->
-            <button id="libraryButton" class="side-button hidden" title="Library: search your notes" aria-label="Library">
-                <svg viewBox="0 0 24 24" aria-hidden="true">
-                    <path d="M4 5h6a2 2 0 0 1 2 2v12a2 2 0 0 0-2-2H4zM20 5h-6a2 2 0 0 0-2 2v12a2 2 0 0 1 2-2h6z" />
-                </svg>
+            <span class="bar-divider"></span>
+
+            <button id="toggleGrid" class="bar-button" title="Show or hide the grid (G)" aria-label="Grid">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h16v16H4zM9.3 4v16M14.7 4v16M4 9.3h16M4 14.7h16" /></svg>
+            </button>
+            <button id="toggleNoteMarkers" class="bar-button dm-only" title="Show or hide your note pins" aria-label="Note pins">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 21s-6.5-5.8-6.5-11a6.5 6.5 0 0 1 13 0c0 5.2-6.5 11-6.5 11z" /><circle cx="12" cy="10" r="2.3" /></svg>
+            </button>
+            <button id="togglePanel" class="bar-button" title="Show or hide the initiative list" aria-label="Initiative list">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6h11M9 12h11M9 18h11M4.5 6h.01M4.5 12h.01M4.5 18h.01" /></svg>
+            </button>
+
+            <span class="bar-divider dm-only"></span>
+
+            <!-- The DM's library (see notes.js) and boards -->
+            <button id="libraryButton" class="bar-button hidden" title="Library: search your notes" aria-label="Library">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h6a2 2 0 0 1 2 2v12a2 2 0 0 0-2-2H4zM20 5h-6a2 2 0 0 0-2 2v12a2 2 0 0 1 2-2h6z" /></svg>
+            </button>
+            <button id="scenesButton" class="bar-button dm-only" title="Boards: add or switch boards, save or load the session" aria-label="Boards">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 4h12v12H8z" /><path d="M16 16v4H4V8h4" /></svg>
             </button>
         </div>
 
+        <!-- The library search, above its button -->
         <div id="librarySearch" class="hidden" role="dialog" aria-label="Search your notes">
             <input id="librarySearchInput" class="modal-input" type="search" placeholder="Search your notes…" spellcheck="false" autocomplete="off">
 
@@ -75,40 +178,22 @@
             </footer>
         </div>
 
-        <div id="mapControls">
-            <button id="zoomIn" aria-label="Zoom in" title="Zoom in">+</button>
-            <button id="zoomOut" aria-label="Zoom out" title="Zoom out">−</button>
-            <button id="toggleGrid" title="Show or hide the grid">Grid</button>
-            <button id="toggleDoors" title="Show or hide where the doors are">Doors</button>
-            <button data-tool="ruler" title="Measure distances (1 square = 5 ft)">Ruler</button>
-            <button id="togglePanel" title="Show or hide the initiative list">Initiative</button>
-
-            <!-- DM only -->
-            <div id="dmTools" class="hidden">
-                <button data-tool="reveal" title="Drag over squares to show them to the players">Reveal</button>
-                <button data-tool="hide" title="Drag over squares to hide them again">Hide</button>
-                <button data-tool="enemy" title="Click a square to place an enemy">Enemy</button>
-                <button data-tool="draw" title="Draw lines everyone can see (the eraser is with the colours)">Draw</button>
-                <button data-tool="door" title="Drag along the grid to add a door">Door</button>
-                <button data-tool="note" title="Click a spot to add a shortcut to one of your notes">Note</button>
-                <button id="toggleNoteMarkers" title="Show or hide your note shortcuts">Notes</button>
-
-                <div id="drawOptions" class="hidden">
-                    <div id="colorSwatches"></div>
-                    <button id="clearDrawings" title="Erase all drawings">Clear</button>
-                </div>
-            </div>
-
-            <span id="mapHint" class="map-hint">Hold Shift to snap to the grid</span>
-        </div>
-
         <!-- =====================================================
             INITIATIVE LIST
         ===================================================== -->
         <aside id="playersPanel" aria-label="Initiative">
             <div id="panelHeader">
                 <h2>Initiative</h2>
-                <button id="sortInitiative" class="hidden" title="Order by initiative, highest first">Sort</button>
+                <button id="addEventButton" class="dm-only" title="Add an event to the turn order (rename it, hide it or give it a token from its card)">+ Event</button>
+                <button id="sortInitiative" class="dm-only" title="Order by initiative, highest first">Sort</button>
+            </div>
+
+            <!-- DM only: whose turn it is (players don't see this) -->
+            <div id="turnBar" class="dm-only">
+                <span id="roundLabel">Not started</span>
+                <button id="prevTurn" title="Back one turn (Shift+T)" aria-label="Previous turn">◀</button>
+                <button id="nextTurn" class="primary" title="Next turn (T)">Start</button>
+                <button id="endCombat" title="Stop tracking turns">End</button>
             </div>
 
             <p id="playerListEmpty" class="result-label hidden">Nobody here yet.</p>
@@ -132,10 +217,7 @@
 
                 <div class="button-pair">
                     <button id="hostButton" class="primary">Host as DM</button>
-                    <button id="chooseMapButton" type="button">Choose map file</button>
                 </div>
-
-                <input id="mapFileInput" type="file" accept=".dd2vtt,.uvtt,.df2vtt" hidden>
                 <button id="rehostButton" class="hidden"></button>
 
                 <hr class="roll-divider">

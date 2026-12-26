@@ -9,7 +9,8 @@ const closableOverlays = [
     "dexResultOverlay",
     "inventoryOverlay",
     "infoResultOverlay",
-    "braceletOverlay"
+    "braceletOverlay",
+    "diceSettingsOverlay"
 ].map($);
 
 for (const overlay of closableOverlays) {

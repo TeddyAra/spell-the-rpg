@@ -3,6 +3,7 @@ import { state, saveState, MAGIC_SCHOOLS, effectiveMaxHealth } from "./state.js"
 import { rollDice } from "./dice.js";
 import { renderSpellSlots } from "./spellSlots.js";
 import { renderSpellMenu } from "./spellcasting.js";
+import { renderDeathSaves, deathSaveFailed, resetDeathSaves } from "./deathSaves.js";
 
 const initiativeModifier = dexterity => Math.floor((dexterity - 10) / 2);
 
@@ -30,14 +31,29 @@ function updateHPDisplay() {
     $("hpMaxDisplay").textContent = effectiveMaxHealth();
     $("tempHPDisplay").textContent = state.temporaryHealth > 0 ? `+${state.temporaryHealth}` : "";
 
+    // The button fills up from the left as far as the health goes, then temporary HP in a darker blue,
+    // as far as the end of the button (see style.css)
+    const percent = health => `${Math.min(100, health / effectiveMaxHealth() * 100)}%`;
+    const hpButton = $("hpManagerButton");
+
+    hpButton.style.setProperty("--hp", percent(state.currentHealth));
+    hpButton.style.setProperty("--hp-temp", percent(state.currentHealth + state.temporaryHealth));
+
     $("hpModalCurrent").textContent = state.currentHealth;
     $("hpModalMax").textContent = effectiveMaxHealth();
 
     tempHPInput.value = state.temporaryHealth;
+
+    renderDeathSaves();
 }
 
-/* Negative amounts are damage, which is taken from temporary HP first. */
+/*
+ * Negative amounts are damage, which is taken from temporary HP first.
+ * Damage at 0 HP is a failed death save; any healing from 0 HP clears them.
+ */
 export function updateCurrentHealth(amount) {
+    const wasDown = state.currentHealth === 0;
+
     if (amount < 0) {
         let damage = -amount;
 
@@ -47,8 +63,16 @@ export function updateCurrentHealth(amount) {
         damage -= tempDamage;
 
         state.currentHealth = clamp(state.currentHealth - damage, 0, effectiveMaxHealth());
+
+        if (wasDown && damage > 0) {
+            deathSaveFailed();
+        }
     } else {
         state.currentHealth = clamp(state.currentHealth + amount, 0, effectiveMaxHealth());
+    }
+
+    if (state.currentHealth > 0) {
+        resetDeathSaves();
     }
 
     updateHPDisplay();

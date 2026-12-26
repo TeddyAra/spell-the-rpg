@@ -1,14 +1,47 @@
+/*
+ * The "Beyond" look, like the D&D Beyond character sheet: dark slate,
+ * framed boxes, condensed capitals and a bright blue. Every colour comes
+ * from these variables; map.css uses them too.
+ */
 :root {
-    --bg: #101116;
-    --panel: #1b1d25;
-    --panel-2: #242733;
-    --text: #f3f3f5;
-    --muted: #a8abb7;
-    --accent: #9d7cff;
-    --accent-hover: #b094ff;
-    --highlight: #34baeb;
-    --danger: #d35f6f;
-    --border: #3a3d4b;
+    --font-body: "Roboto", "Segoe UI", system-ui, sans-serif;
+    --font-label: "Roboto Condensed", "Arial Narrow", sans-serif;
+
+    --bg: #1d2229;
+    --bg-glow: #2a313a;
+    --panel: #262c34;
+    --panel-2: #1a1e24;
+    --button-hover: #2b333d;
+    --inset: #1b2027;
+    --input: #15191e;
+
+    --text: #eceef1;
+    --muted: #8d97a3;
+    --accent: #1b9af7;
+    --accent-hover: #47aef9;
+    --accent-rgb: 27, 154, 247;
+    --on-accent: #ffffff;
+    --highlight: #e40712;
+
+    --danger: #e5484d;
+    --danger-rgb: 229, 72, 77;
+    --danger-text: #ff8a8d;
+    --danger-inset: #2a1719;
+    --success: #3fb950;
+    --success-text: #7ee08f;
+
+    --border: #3d4855;
+    --border-strong: #56636f;
+
+    /* The frames' inner line */
+    --frame: #2f3842;
+
+    --backdrop: rgba(10, 12, 15, 0.7);
+
+    --tile-light: #f4f6f8;
+    --tile-dark: #d9dee4;
+    --tile-border: #3d4855;
+    --tile-text: #1d2229;
 }
 
 * {
@@ -25,27 +58,20 @@ body {
     margin: 0;
     min-height: 100vh;
 
-    background:
-        radial-gradient(
-            circle at 50% 30%,
-            #1b1d2b 0%,
-            var(--bg) 55%
-        );
+    /* The lighter band along the top, like the sheet's header */
+    background: linear-gradient(var(--bg-glow) 0, var(--bg) 320px) fixed, var(--bg);
 
     color: var(--text);
 
-    font-family:
-        system-ui,
-        -apple-system,
-        BlinkMacSystemFont,
-        "Segoe UI",
-        sans-serif;
+    font-family: var(--font-body);
 
     overflow: hidden;
 }
 
 button,
-input {
+input,
+select,
+textarea {
     font: inherit;
 }
 
@@ -66,8 +92,8 @@ button {
 }
 
 button:hover {
-    background: #303342;
-    border-color: #55596b;
+    background: var(--button-hover);
+    border-color: var(--border-strong);
 }
 
 button:active {
@@ -88,7 +114,7 @@ button:disabled {
 .primary {
     background: var(--accent);
     border-color: var(--accent);
-    color: #fff;
+    color: var(--on-accent);
 }
 
 .primary:hover {
@@ -97,7 +123,11 @@ button:disabled {
 }
 
 .danger {
-    border-color: var(--danger);
+    border-color: rgba(var(--danger-rgb), 0.45);
+}
+
+.danger:hover {
+    border-color: rgba(var(--danger-rgb), 0.65);
 }
 
 .roll-divider {
@@ -115,11 +145,19 @@ button:disabled {
 
 /* Two side-by-side buttons, e.g. Damage / Heal or Cast / Cancel */
 .button-pair {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 10px;
+    display: flex;
+    justify-content: center;
+    gap: 12px;
 
     margin-top: 16px;
+}
+
+.actions button,
+.button-pair button {
+    min-width: 120px;
+    min-height: 42px;
+
+    padding: 10px 22px;
 }
 
 /* =========================================================
@@ -133,13 +171,23 @@ button:disabled {
     height: 100vh;
 }
 
-.icon-button {
+/* The round buttons in the top left, spread over the width of the menu below */
+#topButtons {
     position: absolute;
-
+    left: 18px;
     top: 18px;
 
-    width: 58px;
-    height: 58px;
+    width: 310px;
+
+    display: flex;
+    justify-content: space-between;
+
+    z-index: 5;
+}
+
+.icon-button {
+    width: 62px;
+    height: 62px;
 
     display: grid;
     place-items: center;
@@ -149,8 +197,6 @@ button:disabled {
     border-radius: 50%;
 
     background: var(--panel);
-
-    z-index: 5;
 }
 
 .icon-button img {
@@ -163,19 +209,22 @@ button:disabled {
     user-select: none;
 }
 
-#characterButton {
-    left: 18px;
+.icon-button svg {
+    width: 34px;
+    height: 34px;
+
+    fill: none;
+    stroke: #fff;
+    stroke-width: 1.8;
+    stroke-linejoin: round;
+
+    pointer-events: none;
 }
 
-#inventoryButton {
-    left: 86px;
+.icon-button svg .pip {
+    fill: #fff;
+    stroke: none;
 }
-
-#mapButton {
-    left: 154px;
-}
-
-
 
 #rollMenu {
     position: absolute;
@@ -245,11 +294,39 @@ button:disabled {
     color: var(--highlight);
 }
 
+/* After a school roll: a small panel at the top centre, clear of the menus on either side */
 #spellControl {
+    position: fixed;
+
+    top: 18px;
+    left: 50%;
+
+    width: auto;
+    min-height: 0;
+
     display: flex;
     justify-content: center;
-    align-items: end;
-    gap: 10px;
+    align-items: center;
+    gap: 14px;
+
+    padding: 10px 10px 10px 16px;
+
+    transform: translateX(-50%);
+
+    background: var(--panel);
+
+    border: 1px solid var(--accent);
+    border-radius: 8px;
+
+    box-shadow: inset 0 0 0 2px var(--panel), inset 0 0 0 3px var(--frame), 0 12px 40px rgba(0, 0, 0, 0.5);
+
+    white-space: nowrap;
+
+    z-index: 15;
+}
+
+#spellControl button {
+    padding: 6px 14px;
 }
 
 /* It borrows .roll-button's look, but not the gap it puts before a button's last span */
@@ -310,7 +387,7 @@ button:disabled {
 .quick-roll button:hover {
     background: var(--accent);
     border-color: var(--accent);
-    color: #fff;
+    color: var(--on-accent);
 }
 
 /* Buttons in two columns: AC / Initiative, schools, dice */
@@ -335,7 +412,7 @@ button:disabled {
 
     padding: 20px;
 
-    background: rgba(0, 0, 0, 0.68);
+    background: var(--backdrop);
 }
 
 .modal {
@@ -349,7 +426,7 @@ button:disabled {
     background: var(--panel);
 
     border: 1px solid var(--border);
-    border-radius: 14px;
+    border-radius: 8px;
 
     box-shadow: 0 24px 80px rgba(0, 0, 0, 0.55);
 }
@@ -368,7 +445,7 @@ button:disabled {
     border: 1px solid var(--border);
     border-radius: 7px;
 
-    background: #11131a;
+    background: var(--input);
     color: var(--text);
 }
 
@@ -474,7 +551,7 @@ button:disabled {
     padding: 10px 12px;
     margin: 10px 0;
 
-    background: #13151c;
+    background: var(--inset);
 
     border: 1px solid var(--border);
     border-radius: 8px;
@@ -488,7 +565,7 @@ button:disabled {
     margin-top: 15px;
     padding: 12px;
 
-    background: #13151c;
+    background: var(--inset);
 
     border: 1px solid var(--border);
     border-radius: 8px;
@@ -517,71 +594,141 @@ button:disabled {
     display: grid;
     place-items: center;
 
-    border: 1px solid #464a5a;
+    border: 1px solid var(--border-strong);
     border-radius: 6px;
 
-    background: #2c2f3c;
+    background: var(--panel-2);
 
     font-weight: 700;
 }
 
 .die.high {
     border-color: var(--accent);
-    color: #fff;
+    color: var(--accent);
 }
 
 /* =========================================================
-   TILE SELECTION
+   GET TILES (see tiles.js)
    ========================================================= */
+
+/* Random tiles and specific letters, each in its own box so they don't look like one control */
+.tile-section {
+    margin-top: 14px;
+    padding: 12px 14px;
+
+    border: 1px solid var(--border);
+    border-radius: 6px;
+
+    background: var(--inset);
+    box-shadow: inset 0 0 0 2px var(--inset), inset 0 0 0 3px var(--frame);
+}
+
+.tile-section h3 {
+    margin: 0;
+}
+
+.tile-section .modal-element {
+    margin: 8px 0 0;
+}
+
+.tile-section .settings-heading {
+    margin-bottom: 0;
+}
+
+.tile-section .settings-heading button {
+    padding: 4px 12px;
+}
+
+.tile-section .settings-note {
+    margin: 6px 0 10px;
+}
 
 #tileSelectionGrid {
     display: grid;
     grid-template-columns: repeat(9, 1fr);
     gap: 6px;
-
-    margin-top: 14px;
 }
 
-#tileSelectionGrid label {
+.letter-pick {
     position: relative;
+}
 
-    min-height: 38px;
-
-    display: grid;
-    place-items: center;
+/* Click to add one */
+.letter-add {
+    width: 100%;
+    min-height: 40px;
 
     padding: 5px;
 
-    border: 1px solid var(--border);
     border-radius: 7px;
 
     background: var(--panel-2);
-
-    cursor: pointer;
 
     font-weight: 700;
 
     user-select: none;
 }
 
-#tileSelectionGrid label:hover {
-    background: #303342;
-    border-color: #55596b;
-}
-
-/* The checkbox itself is invisible; the whole label acts as the toggle */
-#tileSelectionGrid input {
-    position: absolute;
-
-    opacity: 0;
-
-    pointer-events: none;
-}
-
-#tileSelectionGrid label:has(input:checked) {
+.letter-pick.chosen .letter-add {
     background: var(--accent);
     border-color: var(--accent);
-    color: #fff;
+    color: var(--on-accent);
+}
+
+/* How many, in the top right corner */
+.letter-count {
+    position: absolute;
+
+    top: 2px;
+    right: 4px;
+
+    font-size: 11px;
+    font-weight: 800;
+}
+
+/* − in the top left corner, once there's at least one */
+.letter-remove {
+    position: absolute;
+
+    top: -6px;
+    left: -6px;
+
+    width: 20px;
+    height: 20px;
+
+    display: none;
+    place-items: center;
+
+    padding: 0;
+
+    border-radius: 50%;
+
+    font-size: 13px;
+    font-weight: 800;
+    line-height: 1;
+}
+
+.letter-pick.chosen .letter-remove {
+    display: grid;
+}
+
+/* Shared with Spellbound's settings window */
+.settings-heading {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 12px;
+
+    margin-bottom: 10px;
+}
+
+.settings-note {
+    margin: 10px 0;
+
+    color: var(--muted);
+
+    font-size: 14px;
+    line-height: 1.45;
 }
 
 @media (max-width: 520px) {
@@ -674,14 +821,14 @@ button:disabled {
     display: grid;
     place-items: center;
 
-    border: 1px solid #8d7652;
+    border: 1px solid var(--tile-border);
     border-radius: 5px;
 
-    background: linear-gradient(135deg, #d2dff0 0%, #c3c0eb 100%);
+    background: linear-gradient(135deg, var(--tile-light) 0%, var(--tile-dark) 100%);
 
-    color: #302616;
+    color: var(--tile-text);
 
-    font-family: Georgia, "Times New Roman", serif;
+    font-family: var(--font-label);
 
     font-size: 27px;
     font-weight: 700;
@@ -718,7 +865,7 @@ button:disabled {
     right: 4px;
     bottom: 2px;
 
-    font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    font-family: var(--font-body);
 
     font-size: 10px;
     font-weight: 700;
@@ -736,7 +883,7 @@ button:disabled {
 
     background: var(--accent);
 
-    box-shadow: 0 0 8px rgba(157, 124, 255, 0.6);
+    box-shadow: 0 0 8px rgba(var(--accent-rgb), 0.6);
 
     pointer-events: none;
 }
@@ -757,10 +904,12 @@ button:disabled {
     display: grid;
     place-items: center;
 
-    border: 2px dashed var(--accent);
-    border-radius: 14px;
+    border: 2px dashed var(--border-strong);
+    border-radius: 8px;
 
-    background: rgba(157, 124, 255, 0.08);
+    background: rgba(255, 255, 255, 0.02);
+
+    font-family: var(--font-label);
 
     color: var(--muted);
 
@@ -776,8 +925,9 @@ button:disabled {
 
 #safeZone.active {
     border-style: solid;
+    border-color: var(--accent);
 
-    background: rgba(157, 124, 255, 0.18);
+    background: rgba(var(--accent-rgb), 0.12);
 
     color: var(--text);
 }
@@ -803,10 +953,10 @@ button:disabled {
 
     padding: 8px 8px 8px 14px;
 
-    background: #13151c;
+    background: var(--inset);
 
     border: 1px solid var(--border);
-    border-radius: 10px;
+    border-radius: 6px;
 }
 
 .item-card.active {
@@ -974,7 +1124,7 @@ button:disabled {
     border: 2px dashed var(--accent);
     border-radius: 4px;
 
-    background: rgba(157, 124, 255, 0.12);
+    background: rgba(var(--accent-rgb), 0.12);
 
     pointer-events: none;
 }
@@ -982,4 +1132,465 @@ button:disabled {
 .scrabble-letter.selected {
     outline: 3px solid var(--accent);
     outline-offset: 2px;
+}
+
+/* =========================================================
+   DEATH SAVES (at 0 HP; see deathSaves.js)
+   ========================================================= */
+
+#hpManagerButton.down {
+    border-color: var(--danger);
+}
+
+#hpManagerButton.down #hpCurrentDisplay {
+    color: var(--danger);
+}
+
+#deathSaves {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+
+    padding: 10px 14px 12px;
+
+    background: var(--danger-inset);
+
+    border: 1px solid var(--danger);
+    border-radius: 8px;
+}
+
+.death-saves-header {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+
+    font-size: 13px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+}
+
+.death-saves-header > span:first-child {
+    color: var(--muted);
+}
+
+#deathSaveStatus {
+    flex: 1;
+
+    color: var(--danger);
+}
+
+#deathSaveStatus[data-kind="stable"] {
+    color: var(--success-text);
+}
+
+#resetDeathSaves {
+    padding: 3px 9px;
+
+    font-size: 12px;
+    text-transform: none;
+    letter-spacing: 0;
+}
+
+.death-save-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+
+    font-size: 15px;
+    font-weight: 650;
+}
+
+.death-save-boxes {
+    display: flex;
+    gap: 8px;
+}
+
+.death-save-box {
+    width: 22px;
+    height: 22px;
+
+    padding: 0;
+
+    border: 2px solid var(--muted);
+    border-radius: 50%;
+
+    background: none;
+}
+
+.death-save-boxes[data-kind="successes"] .death-save-box.checked {
+    border-color: var(--success);
+    background: var(--success);
+    box-shadow: inset 0 0 0 3px var(--danger-inset);
+}
+
+.death-save-boxes[data-kind="failures"] .death-save-box.checked {
+    border-color: var(--danger);
+    background: var(--danger);
+    box-shadow: inset 0 0 0 3px var(--danger-inset);
+}
+
+#rollDeathSave {
+    padding: 8px;
+
+    font-weight: 650;
+}
+
+/* =========================================================
+   DICE SETTINGS (see diceSettings.js)
+   ========================================================= */
+
+#diceSettingsOverlay .dice-finishes {
+    margin: 10px 0 4px;
+}
+
+.dice-color-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+
+    margin: 8px 0;
+}
+
+.dice-two-tone {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+
+    margin: 12px 0;
+
+    color: var(--muted);
+
+    cursor: pointer;
+}
+
+.dice-two-tone input {
+    width: 18px;
+    height: 18px;
+
+    accent-color: var(--accent);
+}
+
+/* =========================================================
+   COLOUR PICKER (see colorPicker.js)
+   ========================================================= */
+
+.color-button {
+    min-width: 150px;
+
+    display: flex;
+    align-items: center;
+    gap: 10px;
+
+    padding: 6px 12px 6px 6px;
+
+    font-size: 14px;
+    font-variant-numeric: tabular-nums;
+}
+
+.color-button-swatch {
+    width: 26px;
+    height: 26px;
+
+    border: 1px solid rgba(255, 255, 255, 0.25);
+    border-radius: 6px;
+}
+
+.color-popover {
+    position: fixed;
+
+    z-index: 30;
+
+    width: 244px;
+
+    padding: 10px;
+
+    background: var(--panel);
+
+    border: 1px solid var(--border);
+    border-radius: 10px;
+
+    box-shadow: 0 16px 40px rgba(0, 0, 0, 0.6);
+}
+
+.color-grid {
+    display: grid;
+    grid-template-columns: repeat(6, 1fr);
+    gap: 6px;
+}
+
+.color-tile {
+    aspect-ratio: 1;
+
+    padding: 0;
+
+    border: 2px solid rgba(255, 255, 255, 0.12);
+    border-radius: 6px;
+}
+
+.color-tile:hover {
+    border-color: var(--on-accent);
+}
+
+.color-tile.selected {
+    border-color: var(--on-accent);
+    box-shadow: 0 0 0 2px var(--accent);
+}
+
+.color-tile.color-random {
+    width: 100%;
+
+    aspect-ratio: auto;
+
+    display: flex;
+    align-items: center;
+    gap: 10px;
+
+    margin-bottom: 8px;
+    padding: 6px;
+
+    background: var(--panel-2);
+
+    font-size: 14px;
+}
+
+.color-custom {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+
+    margin-top: 10px;
+    padding: 6px;
+
+    border-radius: 7px;
+
+    background: var(--panel-2);
+
+    cursor: pointer;
+
+    font-size: 14px;
+}
+
+.color-custom input {
+    width: 32px;
+    height: 26px;
+
+    padding: 0;
+
+    border: none;
+
+    background: none;
+
+    cursor: pointer;
+}
+
+/* The finishes in the dice window */
+.dice-finishes {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 8px;
+}
+
+.dice-finish {
+    padding: 8px 6px;
+
+    font-size: 14px;
+}
+
+.dice-finish.selected {
+    border-color: var(--accent);
+    box-shadow: inset 0 0 0 1px var(--accent);
+    color: var(--on-accent);
+}
+
+/* =========================================================
+   BEYOND LOOK
+   ========================================================= */
+
+/* Framed boxes: an outer line, a gap, then a fainter inner line */
+.roll-button,
+.result-row,
+.rolls,
+.item-card {
+    border: 1px solid var(--border);
+    border-radius: 6px;
+
+    box-shadow: inset 0 0 0 2px var(--panel-2), inset 0 0 0 3px var(--frame);
+}
+
+.result-row,
+.rolls,
+.item-card {
+    box-shadow: inset 0 0 0 2px var(--inset), inset 0 0 0 3px var(--frame);
+}
+
+.item-card.active {
+    box-shadow: inset 0 0 0 1px var(--accent), inset 0 0 0 3px var(--frame);
+}
+
+.roll-button:hover:not(:disabled) {
+    border-color: var(--accent);
+}
+
+/* Condensed capitals for buttons and labels */
+.roll-button,
+.actions button,
+.button-pair button,
+#addItemForm button,
+#rollDeathSave {
+    font-family: var(--font-label);
+    font-weight: 700;
+
+    text-transform: uppercase;
+    letter-spacing: 0.02em;
+}
+
+/* A touch smaller, so labels fit in capitals */
+.roll-button {
+    font-size: 15px;
+}
+
+/* The buttons inside the spell bar keep their own case */
+#spellControl button {
+    font-family: var(--font-label);
+    font-weight: 700;
+
+    text-transform: uppercase;
+}
+
+.rolls-title,
+.death-saves-header > span:first-child {
+    font-family: var(--font-label);
+    font-weight: 700;
+
+    color: var(--text);
+
+    font-size: 13px;
+    letter-spacing: 0.03em;
+    text-transform: uppercase;
+}
+
+/* Registered so the fill slides when the health changes */
+@property --hp {
+    syntax: "<percentage>";
+    inherits: false;
+    initial-value: 100%;
+}
+
+@property --hp-temp {
+    syntax: "<percentage>";
+    inherits: false;
+    initial-value: 100%;
+}
+
+/*
+ * Hit points in the sheet's bright blue box, filled from the left as far as the
+ * health goes (--hp), then temporary HP in a darker blue (to --hp-temp; see character.js)
+ */
+#hpManagerButton {
+    --hp-fill: var(--accent);
+    --hp-temp-fill: #0e5f9c;
+    --hp-empty: var(--panel-2);
+
+    border-color: var(--accent);
+
+    background: linear-gradient(
+        to right,
+        var(--hp-fill) var(--hp),
+        var(--hp-temp-fill) var(--hp) var(--hp-temp),
+        var(--hp-empty) var(--hp-temp)
+    );
+    box-shadow: none;
+
+    color: #fff;
+
+    transition:
+        --hp 0.4s ease,
+        --hp-temp 0.4s ease,
+        border-color 0.15s,
+        transform 0.08s;
+}
+
+#hpManagerButton:hover {
+    --hp-fill: var(--accent-hover);
+    --hp-temp-fill: #1572b8;
+    --hp-empty: var(--button-hover);
+}
+
+#hpManagerButton #tempHPDisplay {
+    color: #fff;
+}
+
+#hpManagerButton.down {
+    border-color: var(--danger);
+
+    background: var(--danger);
+}
+
+#hpManagerButton.down #hpCurrentDisplay {
+    color: #fff;
+}
+
+#deathSaves {
+    border-radius: 6px;
+
+    box-shadow: inset 0 0 0 2px var(--danger-inset), inset 0 0 0 3px rgba(var(--danger-rgb), 0.35);
+}
+
+#deathSaveStatus {
+    color: var(--danger-text);
+}
+
+/* Window titles: plain and clean; section headings in condensed capitals */
+.modal h2 {
+    font-weight: 500;
+}
+
+.modal h3 {
+    margin: 0;
+
+    font-size: 17px;
+    font-family: var(--font-label);
+    font-weight: 700;
+
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+}
+
+/* Header icons: plain white glyphs, no circles */
+.icon-button {
+    border-color: transparent;
+    border-radius: 8px;
+
+    background: transparent;
+}
+
+.icon-button:hover {
+    border-color: var(--border);
+
+    background: var(--button-hover);
+}
+
+.roll-divider {
+    height: 1px;
+
+    margin: 4px 0;
+
+    border: 0;
+
+    background: var(--border);
+}
+
+#endTurnButton {
+    background: var(--panel-2);
+}
+
+#tileSelectionBanner {
+    border-radius: 8px;
+
+    box-shadow: inset 0 0 0 2px var(--panel), inset 0 0 0 3px var(--frame), 0 12px 40px rgba(0, 0, 0, 0.5);
+}
+
+.scrabble-letter-value {
+    font-family: var(--font-label);
 }

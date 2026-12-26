@@ -10,25 +10,32 @@ import Peer from "peerjs";
  *
  * Shared game (the DM's copy):
  *   { players: { [playerId]: { name, summary, token: { x, y }, online } },
- *     mapName, revealed: [grid square numbers], coordinates,
- *     enemies: { [id]: { x, y, number, name, hp, maxHp } }, drawings: [{ id, color, width, points }],
- *     turnOrder: ["player:<id>" | "enemy:<id>", ...], initiative: { [key]: number },
- *     doors: [{ id, a: { x, y }, b: { x, y }, visible }] (drawn by the DM, ends in grid squares),
- *     noteMarkers: [{ id, x, y, title }] (the DM's shortcuts to notes; never sent to players) }
+ *     mapName (the board being shown), coordinates,
+ *     ...the scene on that board:
+ *     gridSize,
+ *     enemies: { [id]: { x, y, number, name, hp, maxHp, template? } },
+ *     others: { [id]: { name, type: "ally" | "event", hp, maxHp, token: { x, y } | null, hidden } },
+ *     drawings: [{ id, color, width, points, owner }] (see drawings.js), areas: [area] (see areas.js),
+ *     turnOrder: ["player:<id>" | "enemy:<id>" | "other:<id>", ...], initiative: { [key]: number },
+ *     currentTurn: key | null, round (the DM's secret),
+ *     noteMarkers: [{ id, x, y, title }] (the DM's shortcuts to notes; never sent to players),
+ *     scenes: { [board name]: the same for the room's other boards, plus tokens: { [playerId]: { x, y } } } }
  *
  * Only the DM gets the full character summaries. Players are sent names,
  * health and token positions only (see publicPlayer), so the rest can't be
- * dug out of their browser either. The same goes for the map: players only
- * ever receive pictures of revealed squares (see fog.js), never the map itself.
+ * dug out of their browser either.
  *
  * Messages
- *   player → DM:  hello { id, name, summary }, summary { summary }, move { id, x, y }
- *   DM → player:  game { game }, player { id, player }, move { id, x, y },
- *                 blocks { blocks: [{ key, version, x, y, width, height, type, data }] },
- *                 enemies { enemies }   only the ones on revealed squares, without their health
+ *   player → DM:  hello { id, name, summary }, summary { summary }, move { id, x, y },
+ *                 ping { x, y }, stroke { stroke }, erase { ids } (their own lines)
+ *   DM → player:  game { game }  (also when the DM switches to another board)
+ *                 player { id, player }, move { id, x, y },
+ *                 enemies { enemies }   without their health
+ *                 others { others }     allies and events the DM hasn't hidden
  *                 order { order, initiative }   the initiative list (visible entries only)
- *                 doors { doors }       only visible doors next to squares players can see
- *                 drawings { drawings }, stroke { stroke }, erase { ids }
+ *                 areas { areas }       the DM's area templates
+ *                 ping { x, y, color, name }
+ *                 drawings { drawings }, stroke { stroke }, erase { ids }   from the DM or any player
  */
 
 // Namespaces our room ids on the shared PeerJS server
@@ -38,6 +45,7 @@ const CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
 const CODE_LENGTH = 5;
 
 const RETRY_DELAY = 3000;
+const SAVE_DELAY = 300; // ms: changes in quick succession (dragging a token) are saved once
 
 export function newRoomCode() {
     let code = "";
@@ -89,23 +97,28 @@ export function loadSavedGame(code) {
     }
 }
 
+/* Returns whether it worked. If storage is full or blocked the game still works, it just won't be restored. */
 function saveGame(code, game) {
     try {
         localStorage.setItem(savedGameKey(code), JSON.stringify(game));
+
+        return true;
     } catch {
-        // Storage full or blocked: the game still works, it just won't be restored.
+        return false;
     }
 }
 
 export class Room {
     /*
      * me:      { id, name, summary }
-     * spawn:   (numberOfPlayers) => { x, y } for a new player's token
+     * spawn:   () => { x, y } for a new player's token
      * events:  { status(text, kind), game(game), move(id, x, y),
-     *            playerJoined(connection)  DM: send them the revealed map
-     *            blocks(blocks)            player: map pictures arrived
-     *            blocksReset()             player: forget the map (a fresh copy follows)
-     *            dmMessage(message)        player: enemies / order / doors / drawings / stroke / erase from the DM }
+     *            playerJoined(connection)  DM: send them the board
+     *            saveFailed()              DM: the browser didn't store the game
+     *            boardReset()              player: forget the board (a fresh copy follows)
+     *            dmMessage(message)        player: enemies / others / order / areas / drawings /
+     *                                      stroke / erase / ping from the DM
+     *            playerMessage(connection, message)   DM: a ping / stroke / erase from a player }
      *          kind is "connecting", "connected" or "error"
      */
     constructor({ code, isHost, me, spawn, events }) {
@@ -121,6 +134,7 @@ export class Room {
         this.host = null;              // player: connection to the host
         this.connections = new Set();  // host: connections to players
         this.retryTimer = null;
+        this.saveTimer = null;
         this.closed = false;
 
         if (isHost) {
@@ -160,9 +174,9 @@ export class Room {
         this.sendToHost({ type: "summary", summary });
     }
 
-    /* DM: send map pictures to one player, or to everyone. */
-    sendBlocks(blocks, connection = null) {
-        this.sendToPlayers({ type: "blocks", blocks }, connection);
+    /* DM: everyone forgets the board and gets the game again (e.g. another board). */
+    resendGame() {
+        this.broadcast({ type: "game", game: publicGame(this.game) });
     }
 
     /* DM: send a message to one player, or to everyone. */
@@ -179,6 +193,7 @@ export class Room {
     leave() {
         this.closed = true;
 
+        this.flushSave();
         clearTimeout(this.retryTimer);
         this.peer?.destroy();
     }
@@ -307,6 +322,14 @@ export class Room {
                 this.save();
                 break;
             }
+
+            case "ping":
+            case "stroke":
+            case "erase":
+                if (connection.playerId) {
+                    this.events.playerMessage(connection, message);
+                }
+                break;
         }
     }
 
@@ -318,7 +341,7 @@ export class Room {
                 name: "Player",
                 summary: null,
                 online: false,
-                token: this.spawn(Object.keys(players).length)
+                token: this.spawn()
             };
         }
 
@@ -341,7 +364,21 @@ export class Room {
 
     save() {
         if (this.isHost) {
-            saveGame(this.code, this.game);
+            this.saveTimer ??= setTimeout(() => this.flushSave(), SAVE_DELAY);
+        }
+    }
+
+    /* Saves right now if there's anything waiting to be saved. */
+    flushSave() {
+        if (this.saveTimer === null) {
+            return;
+        }
+
+        clearTimeout(this.saveTimer);
+        this.saveTimer = null;
+
+        if (!saveGame(this.code, this.game) && !this.closed) {
+            this.events.saveFailed();
         }
     }
 
@@ -366,7 +403,7 @@ export class Room {
 
         this.peer.on("error", error => {
             if (error.type === "peer-unavailable") {
-                this.events.status(`Waiting for room ${this.code}… Check the code, and that the host has their map open.`, "connecting");
+                this.events.status(`Waiting for room ${this.code}… Check the code, and that the host has their board open.`, "connecting");
                 this.retryLater();
             } else {
                 this.events.status(`Connection problem (${error.type}). Retrying…`, "error");
@@ -387,7 +424,7 @@ export class Room {
             return;
         }
 
-        // PeerJS's default binary format splits big messages (map pictures) into chunks
+        // PeerJS's default binary format splits big messages (lots of drawings) into chunks
         const connection = this.peer.connect(PEER_PREFIX + this.code, { reliable: true });
 
         connection.on("open", () => {
@@ -419,6 +456,10 @@ export class Room {
         }
     }
 
+    get isConnected() {
+        return Boolean(this.host?.open);
+    }
+
     sendToHost(message) {
         if (this.host?.open) {
             this.host.send(message);
@@ -434,23 +475,19 @@ export class Room {
             case "game":
                 if (message.game?.players) {
                     this.game = message.game;
-                    this.events.blocksReset();
+                    this.events.boardReset();
                     this.events.game(this.game);
                 }
                 break;
 
-            case "blocks":
-                if (Array.isArray(message.blocks)) {
-                    this.events.blocks(message.blocks);
-                }
-                break;
-
             case "enemies":
+            case "others":
             case "order":
-            case "doors":
+            case "areas":
             case "drawings":
             case "stroke":
             case "erase":
+            case "ping":
                 this.events.dmMessage(message);
                 break;
 

@@ -43,6 +43,9 @@ export function readCharacterSummary() {
         maxHp: effectiveMaxHealth(),
         tempHp: state.temporaryHealth,
 
+        // At 0 HP only
+        deathSaves: state.currentHealth === 0 ? { ...state.deathSaves } : null,
+
         ac: state.ac,
         initiative: state.initiative,
 

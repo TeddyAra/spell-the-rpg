@@ -1,9 +1,62 @@
 /*
- * The DM's drawings on the map: freehand strokes in map pixels.
- * stroke: { id, color, width, points: [[x, y], ...] }
+ * Drawings on the board: freehand strokes in board pixels, by anyone in the room.
+ * stroke: { id, color, width, points: [[x, y], ...], owner }
+ *   owner  "dm" or a player's id (older saves have none: those are the DM's).
+ *          Players can only erase their own; the DM can erase everything.
  */
 
 export const DRAW_COLORS = ["#ffffff", "#e5484d", "#f5c542", "#4fbf73", "#34baeb"];
+
+const MAX_WIDTH = 200;
+const MAX_POINTS = 20000;
+
+/* A stroke a player sent, checked and marked as theirs. null if it isn't a proper stroke. */
+export function readStroke(data, owner) {
+    const { id, color, width, points } = data ?? {};
+
+    const valid = typeof id === "string" && id.length > 0 && id.length <= 40 &&
+        DRAW_COLORS.includes(color) &&
+        width > 0 && width <= MAX_WIDTH &&
+        Array.isArray(points) && points.length > 0 && points.length <= MAX_POINTS &&
+        points.every(point => Array.isArray(point) && point.length === 2 && point.every(Number.isFinite));
+
+    return valid ? { id, color, width, points, owner } : null;
+}
+
+/*
+ * Leaves out points that hardly change the line (Ramer–Douglas–Peucker): no point
+ * ends up further than `tolerance` from it. Keeps rooms full of drawings small.
+ */
+export function simplify(points, tolerance) {
+    if (points.length < 3) {
+        return points;
+    }
+
+    const keep = new Set([0, points.length - 1]);
+    const ranges = [[0, points.length - 1]];
+
+    while (ranges.length) {
+        const [first, last] = ranges.pop();
+        let furthest = 0;
+        let index = -1;
+
+        for (let i = first + 1; i < last; i++) {
+            const distance = distanceToSegment(points[i][0], points[i][1], points[first], points[last]);
+
+            if (distance > furthest) {
+                furthest = distance;
+                index = i;
+            }
+        }
+
+        if (furthest > tolerance) {
+            keep.add(index);
+            ranges.push([first, index], [index, last]);
+        }
+    }
+
+    return points.filter((_, index) => keep.has(index));
+}
 
 /* SVG path data for a stroke. A single point becomes a dot (thanks to round line caps). */
 export function pathData(points) {

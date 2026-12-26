@@ -1,4 +1,4 @@
-import { $, show, hide, clamp } from "../dom.js";
+import { $, show, hide, clamp, element } from "../dom.js";
 import { Room, newRoomCode, normalizeRoomCode, loadSavedGame } from "./network.js";
 import {
     initMapView,
@@ -11,55 +11,78 @@ import {
     setGridSize,
     setTool,
     setDrawColor,
-    showDMMap,
-    renderFog,
-    showBlocks,
+    setAreaStyle,
+    showBoard,
+    viewCenter,
     clearMap,
     renderEnemies,
+    renderOthers,
+    renderAreas,
     renderDrawings,
     addStroke,
     removeStrokes,
     renderNoteMarkers,
     setNoteMarkersVisible,
     areNoteMarkersVisible,
-    renderDoors,
-    setDoorsVisible,
-    areDoorsVisible
+    setActiveToken,
+    showPing,
+    tokenColor
 } from "./mapView.js";
-import { DRAW_COLORS, strokeTouches } from "./drawings.js";
+import { DRAW_COLORS, strokeTouches, readStroke } from "./drawings.js";
+import { AREA_SHAPES } from "./areas.js";
 import { renderOverview } from "./overview.js";
 import { readCharacterSummary } from "./summary.js";
-import { loadStoredMap, importMapFile } from "./mapStore.js";
-import { Fog } from "./fog.js";
+import { History } from "./history.js";
+import { loadTemplates, saveTemplate as saveEnemyTemplate, deleteTemplate, mergeTemplates } from "./enemyTemplates.js";
+import { openScenesWindow, refreshScenesWindow } from "./scenes.js";
+import { closeWindow } from "./windows.js";
 import { setLibraryAvailable, pickNote, openNote } from "./notes.js";
 import { STATE_STORAGE_KEY, TILE_BOARD_STORAGE_KEY } from "../state.js";
 
 const PLAYER_ID_KEY = "spellMap:playerId";
 const PLAYER_NAME_KEY = "spellMap:name";
 const LAST_ROOM_KEY = "spellMap:lastRoom";
-const SHOW_DOORS_KEY = "spellMap:showDoors";
 const SHOW_NOTE_MARKERS_KEY = "spellMap:showNoteMarkers";
+const ENEMY_TEMPLATE_KEY = "spellMap:enemyTemplate";
+const AREA_SHAPE_KEY = "spellMap:areaShape";
 
 const DEFAULT_ENEMY_HP = 10;
+
+// The DM's pings and areas
+const DM_COLOR = "#f5c542";
+
+const PING_INTERVAL = 400;    // ms: pinging faster than this is ignored
+
+const SESSION_FORMAT = "spell-the-rpg-session";
+
+const FIRST_BOARD = "Board 1";
+const BOARD_GRID_SIZE = 128; // board pixels per grid square
+
+// What belongs to one board (a scene); see network.js
+const SCENE_FIELDS = [
+    "gridSize", "enemies", "others", "drawings", "noteMarkers", "areas",
+    "turnOrder", "initiative", "currentTurn", "round"
+];
+
+// What the DM's undo puts back, besides the drawings. Whose turn it is isn't undone.
+const UNDO_FIELDS = ["enemies", "others", "noteMarkers", "areas", "turnOrder", "initiative"];
 
 const lobbyOverlay = $("lobbyOverlay");
 const nameInput = $("playerNameInput");
 const roomCodeInput = $("roomCodeInput");
 const lobbyMessage = $("lobbyMessage");
-const mapFileInput = $("mapFileInput");
 
 let room = null;
 let isDM = false;
 
-// Players' views jump to their own token once, when they join
+// Players' views jump to their own token once, when they join (and when the DM changes boards)
 let centeredOnMyToken = false;
 
-// DM only: the map (from their own file) and which squares players can see
-let dmMap = null;
-let fog = null;
-
-// Players only: what the DM shares about enemies and the turn order
+// Players only: what the DM shares about enemies, allies and events, areas, drawings and the turn order
 let shownEnemies = {};
+let shownOthers = {};
+let shownAreas = [];
+let shownDrawings = [];
 let sharedOrder = { order: [], initiative: {} };
 
 function storageGet(key) {
@@ -92,13 +115,22 @@ function playerId() {
 
 const myId = playerId();
 
+function newId() {
+    return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+}
+
+/* The colour of your pings and areas. */
+function myColor() {
+    return isDM ? DM_COLOR : tokenColor(myId);
+}
+
 /*
  * =========================================================
  * MAP + INITIATIVE LIST
  * =========================================================
  */
 
-// List entries are keyed "player:<id>" or "enemy:<id>"
+// List entries are keyed "player:<id>", "enemy:<id>" or "other:<id>" (an ally or event)
 function splitKey(key) {
     const colon = key.indexOf(":");
 
@@ -109,24 +141,48 @@ function enemyName(enemy) {
     return enemy.name || `Enemy ${enemy.number}`;
 }
 
+/* The template an enemy is (or would be saved as): "Goblin 3" is a "Goblin". */
+function templateName(enemy) {
+    return enemy.template ?? (enemyName(enemy).replace(/\s+\d+$/, "") || "Enemy");
+}
+
+function findTemplate(enemy) {
+    const name = templateName(enemy).toLowerCase();
+
+    return loadTemplates().find(template => template.name.toLowerCase() === name);
+}
+
+/* Where an entry's token is, if it has one. */
+function entryPosition(key) {
+    const [kind, id] = splitKey(key);
+
+    if (kind === "player") {
+        return room?.game.players[id]?.token;
+    }
+
+    if (kind === "enemy") {
+        return (isDM ? room?.game.enemies : shownEnemies)?.[id];
+    }
+
+    return (isDM ? room?.game.others : shownOthers)?.[id]?.token;
+}
+
 /* Clicking a name in the list shows that token on the map. */
 function selectEntry(key) {
-    const [kind, id] = splitKey(key);
-    const position = kind === "player"
-        ? room?.game.players[id]?.token
-        : (isDM ? room?.game.enemies : shownEnemies)?.[id];
+    const position = entryPosition(key);
 
     if (position) {
         centerOn(position.x, position.y);
     }
 }
 
-/* DM: the turn order, with every player and enemy in it exactly once (newcomers at the end). */
+/* DM: the turn order, with every player, enemy, ally and event in it exactly once (newcomers at the end). */
 function turnOrder() {
     const game = room.game;
     const keys = [
         ...Object.keys(game.players).map(id => `player:${id}`),
-        ...Object.keys(game.enemies ?? {}).map(id => `enemy:${id}`)
+        ...Object.keys(game.enemies ?? {}).map(id => `enemy:${id}`),
+        ...Object.keys(game.others ?? {}).map(id => `other:${id}`)
     ];
     const order = (game.turnOrder ?? []).filter(key => keys.includes(key));
 
@@ -141,7 +197,7 @@ function turnOrder() {
     return order;
 }
 
-function listEntry(key, players, enemies, initiative) {
+function listEntry(key, players, enemies, others, initiative) {
     const [kind, id] = splitKey(key);
     const base = { key, kind, id, initiative: initiative[key] ?? null };
 
@@ -151,9 +207,23 @@ function listEntry(key, players, enemies, initiative) {
         return { ...base, name: player.name, online: player.online, summary: player.summary };
     }
 
-    const enemy = enemies[id];
+    if (kind === "enemy") {
+        const enemy = enemies[id];
 
-    return { ...base, name: enemyName(enemy), hp: enemy.hp, maxHp: enemy.maxHp };
+        return { ...base, name: enemyName(enemy), hp: enemy.hp, maxHp: enemy.maxHp };
+    }
+
+    const other = others[id];
+
+    return {
+        ...base,
+        name: other.name,
+        type: other.type,
+        hp: other.hp ?? null,
+        maxHp: other.maxHp ?? null,
+        hasToken: Boolean(other.token),
+        hidden: other.type !== "ally" && Boolean(other.hidden)
+    };
 }
 
 function listEntries() {
@@ -164,14 +234,25 @@ function listEntries() {
     const players = room.game.players;
 
     if (isDM) {
-        return turnOrder().map(key => listEntry(key, players, room.game.enemies ?? {}, room.game.initiative ?? {}));
+        const game = room.game;
+        const saved = new Set(loadTemplates().map(template => template.name.toLowerCase()));
+
+        return turnOrder().map(key => {
+            const [kind, id] = splitKey(key);
+
+            return {
+                ...listEntry(key, players, game.enemies ?? {}, game.others ?? {}, game.initiative ?? {}),
+                current: key === game.currentTurn,
+                saved: kind === "enemy" && saved.has(templateName(game.enemies[id]).toLowerCase())
+            };
+        });
     }
 
     // Players: the DM's order, plus anyone who joined since
     const keys = sharedOrder.order.filter(key => {
         const [kind, id] = splitKey(key);
 
-        return kind === "player" ? players[id] : shownEnemies[id];
+        return kind === "player" ? players[id] : kind === "enemy" ? shownEnemies[id] : shownOthers[id];
     });
 
     for (const id of Object.keys(players)) {
@@ -180,11 +261,18 @@ function listEntries() {
         }
     }
 
-    return keys.map(key => listEntry(key, players, shownEnemies, sharedOrder.initiative));
+    return keys.map(key => listEntry(key, players, shownEnemies, shownOthers, sharedOrder.initiative));
 }
 
 function renderList() {
     renderOverview(listEntries(), myId, isDM, listHandlers);
+
+    if (room && isDM) {
+        renderTurnBar();
+    }
+
+    // Only the DM knows whose turn it is
+    setActiveToken(room && isDM ? room.game.currentTurn ?? null : null);
 }
 
 function renderGame(game) {
@@ -204,11 +292,12 @@ $("zoomIn").addEventListener("click", () => zoomBy(1.25));
 $("zoomOut").addEventListener("click", () => zoomBy(0.8));
 
 // On/off buttons light up while they're on
-$("toggleGrid").addEventListener("click", () => {
+function toggleGrid() {
     setGridVisible(!isGridVisible());
     $("toggleGrid").classList.toggle("primary", isGridVisible());
-});
+}
 
+$("toggleGrid").addEventListener("click", toggleGrid);
 
 $("togglePanel").addEventListener("click", () => {
     $("togglePanel").classList.toggle("primary", document.body.classList.toggle("panel-open"));
@@ -216,18 +305,7 @@ $("togglePanel").addEventListener("click", () => {
 
 $("togglePanel").classList.toggle("primary", document.body.classList.contains("panel-open"));
 
-$("toggleDoors").addEventListener("click", () => {
-    const visible = !areDoorsVisible();
-
-    setDoorsVisible(visible);
-    storageSet(SHOW_DOORS_KEY, visible ? "1" : "0");
-    $("toggleDoors").classList.toggle("primary", visible);
-});
-
-setDoorsVisible(storageGet(SHOW_DOORS_KEY) === "1");
-$("toggleDoors").classList.toggle("primary", areDoorsVisible());
-
-// DM: the note shortcuts on the map
+// DM: the note shortcuts on the board
 $("toggleNoteMarkers").addEventListener("click", () => {
     const visible = !areNoteMarkersVisible();
 
@@ -250,34 +328,53 @@ window.addEventListener("storage", event => {
 
 /*
  * =========================================================
- * DM TOOLS
+ * TOOLS
  * =========================================================
  */
 
 const HINTS = {
-    none: "Hold Shift to snap to the grid",
+    none: "Hold Shift to snap to the grid · Alt+click or press and hold to ping",
     ruler: "Drag from one square to another to measure · 1 square = 5 ft",
-    reveal: "Drag over squares to show them to the players · Right-drag moves the map",
-    hide: "Drag over squares to hide them again · Right-drag moves the map",
+    ping: "Click a spot to point it out to everyone",
+    area: "Drag out an area (1 square = 5 ft) · × removes one",
     enemy: "Click a square to place an enemy · Hover an enemy for × to remove it",
-    draw: "Drag to draw · Everyone sees drawings, even over hidden squares",
-    erase: "Drag over lines or doors to erase them",
-    door: "Drag along a grid line to add a door (hidden from players) · Hover a door and click the eye to show or hide it",
-    note: "Click a spot, then pick the note it opens · Hover a shortcut for × to remove it"
+    ally: "Click a square to place an ally · Hover an ally for × to remove it",
+    draw: "Drag to draw · Everyone sees it · Right-drag moves the board",
+    note: "Click a spot, then pick the note it opens · Hover a shortcut for × to remove it",
+    place: "Click a square to put the token there"
 };
+
+// Keyboard shortcuts: tools for everyone, and the DM's tools
+const TOOL_KEYS = { m: "ruler", p: "ping", d: "draw", x: "erase" };
+const DM_TOOL_KEYS = { a: "area", e: "enemy", l: "ally", n: "note" };
 
 let activeTool = null;
 let drawColor = DRAW_COLORS[0];
 
+let hintTimer = null;
+
+function hintFor(tool) {
+    if (tool === "erase") {
+        return isDM ? "Drag over lines to erase them" : "Drag over your own lines to erase them";
+    }
+
+    return HINTS[tool ?? "none"];
+}
+
 function selectTool(tool) {
+    if (tool !== "place") {
+        placingOther = null;
+    }
+
     activeTool = tool;
     setTool(tool);
 
     // The eraser lives in the Draw options, so Draw stays lit while erasing
     const drawing = tool === "draw" || tool === "erase";
 
-    for (const button of document.querySelectorAll("#mapControls [data-tool]")) {
-        button.classList.toggle("primary", button.dataset.tool === tool || (button.dataset.tool === "draw" && drawing));
+    // (Move is the button without a tool)
+    for (const button of document.querySelectorAll("#toolRail [data-tool]")) {
+        button.classList.toggle("primary", button.dataset.tool === (tool ?? "") || (button.dataset.tool === "draw" && drawing));
     }
 
     for (const swatch of document.querySelectorAll("#colorSwatches button")) {
@@ -285,16 +382,53 @@ function selectTool(tool) {
     }
 
     $("drawOptions").classList.toggle("hidden", !drawing);
+    $("enemyOptions").classList.toggle("hidden", tool !== "enemy");
+    $("areaOptions").classList.toggle("hidden", tool !== "area");
+    placeToolOptions();
 
-    // Doors and note shortcuts need to be visible to add (or erase) them
-    if ((tool === "door" || tool === "erase") && !areDoorsVisible()) {
-        $("toggleDoors").click();
-    }
-
+    // Note shortcuts need to be visible to add them
     if (tool === "note" && !areNoteMarkersVisible()) {
         $("toggleNoteMarkers").click();
     }
-    $("mapHint").textContent = HINTS[tool ?? "none"];
+
+    clearTimeout(hintTimer);
+    $("mapHint").textContent = hintFor(tool);
+}
+
+/* A tool's options open next to its button on the rail. */
+function placeToolOptions() {
+    const options = document.querySelector("#toolRail .tool-options:not(.hidden)");
+    const button = document.querySelector("#toolRail .rail-button.primary");
+
+    if (!options || !button) {
+        return;
+    }
+
+    const rail = $("toolRail").getBoundingClientRect();
+    const rect = button.getBoundingClientRect();
+
+    options.style.top = `${rect.top - rail.top + (rect.height - options.offsetHeight) / 2}px`;
+}
+
+// The rail scrolls on short screens: keep the options next to their button
+$("toolRailButtons").addEventListener("scroll", placeToolOptions);
+window.addEventListener("resize", placeToolOptions);
+
+/* Tool buttons (and their shortcut keys) switch a tool on, or back off. */
+function toggleTool(tool) {
+    const active = tool === activeTool || (tool === "draw" && activeTool === "erase");
+
+    selectTool(active ? null : tool);
+}
+
+/* Shows a message where the hints go for a moment. */
+function flashHint(text) {
+    clearTimeout(hintTimer);
+    $("mapHint").textContent = text;
+
+    hintTimer = setTimeout(() => {
+        $("mapHint").textContent = hintFor(activeTool);
+    }, 3500);
 }
 
 // Colour swatches for the draw tool, and the eraser after them
@@ -320,87 +454,187 @@ const eraser = document.createElement("button");
 
 eraser.className = "color-swatch eraser-swatch";
 eraser.dataset.eraser = "1";
-eraser.title = "Eraser: drag over lines or doors to erase them";
+eraser.title = "Eraser (X)";
 eraser.setAttribute("aria-label", "Eraser");
 eraser.addEventListener("click", () => selectTool("erase"));
 $("colorSwatches").appendChild(eraser);
 
-for (const button of document.querySelectorAll("#mapControls [data-tool]")) {
-    button.addEventListener("click", () => {
-        // Clicking the active tool again goes back to just moving around (Draw also ends erasing)
-        const active = button.dataset.tool === activeTool || (button.dataset.tool === "draw" && activeTool === "erase");
+for (const button of document.querySelectorAll("#toolRail [data-tool]")) {
+    button.addEventListener("click", () => toggleTool(button.dataset.tool || null));
+}
 
-        selectTool(active ? null : button.dataset.tool);
-    });
+/* Keys don't count while typing (the note search, names, initiative numbers...). */
+function isTyping(event) {
+    return event.target instanceof Element && Boolean(event.target.closest("input, textarea, select, [contenteditable]"));
 }
 
 document.addEventListener("keydown", event => {
-    if (event.key === "Escape" && room) {
-        selectTool(null);
-    }
-});
-
-/* The pictures for players are made in the background (see fog.js); this just updates what the DM sees. */
-function areaDrawn(start, end, tool) {
-    if (!fog || !room) {
+    if (!room || isTyping(event)) {
         return;
     }
 
-    fog.setArea(start.x, start.y, end.x, end.y, tool === "reveal");
-    renderFog(fog);
+    const key = event.key.toLowerCase();
 
-    room.game.revealed = fog.revealedList();
+    if (event.key === "Escape") {
+        selectTool(null);
+
+        return;
+    }
+
+    // DM: Ctrl+Z undoes, Ctrl+Y or Ctrl+Shift+Z redoes
+    if (event.ctrlKey || event.metaKey) {
+        if (isDM && key === "z") {
+            event.preventDefault();
+
+            if (event.shiftKey) {
+                history.redo();
+            } else {
+                history.undo();
+            }
+        } else if (isDM && key === "y") {
+            event.preventDefault();
+            history.redo();
+        }
+
+        return;
+    }
+
+    if (event.altKey || event.repeat) {
+        return;
+    }
+
+    const tool = TOOL_KEYS[key] ?? (isDM ? DM_TOOL_KEYS[key] : undefined);
+
+    if (tool) {
+        event.preventDefault();
+
+        // A tool button clicked earlier would keep a focus ring that looks like it's still selected
+        if (document.activeElement?.closest?.("#toolRail")) {
+            document.activeElement.blur();
+        }
+
+        toggleTool(tool);
+    } else if (key === "g") {
+        toggleGrid();
+    } else if (!isDM && key === "f") {
+        findMe();
+    } else if (isDM && key === "t") {
+        // T: next turn, Shift+T: back a turn
+        event.preventDefault();
+        advanceTurn(event.shiftKey ? -1 : 1);
+    }
+});
+
+/*
+ * =========================================================
+ * DM: UNDO / REDO
+ * Snapshots of the scene (see history.js), taken before each change. What players
+ * draw or erase goes into every snapshot, so the DM's undo leaves it alone.
+ * =========================================================
+ */
+
+/* The list of drawings is replaced, never changed in place, so snapshots can share it. */
+function captureScene() {
+    const game = room.game;
+
+    return {
+        drawings: game.drawings,
+        rest: JSON.stringify(Object.fromEntries(UNDO_FIELDS.map(field => [field, game[field]])))
+    };
+}
+
+function restoreScene(snapshot) {
+    const data = JSON.parse(snapshot.rest);
+
+    for (const field of UNDO_FIELDS) {
+        room.game[field] = data[field];
+    }
+
+    room.game.drawings = snapshot.drawings;
+
+    refreshScene();
+}
+
+const history = new History({
+    capture: captureScene,
+    restore: restoreScene,
+    onChange() {
+        $("undoButton").disabled = !history.canUndo;
+        $("redoButton").disabled = !history.canRedo;
+    }
+});
+
+/* DM: call before changing the scene, so it can be undone. */
+function checkpoint() {
+    if (room && isDM) {
+        history.checkpoint();
+    }
+}
+
+// Dragging an enemy's or ally's token is one step, however long the drag
+let dragSnapshot = null;
+
+function pieceDragging() {
+    dragSnapshot ??= captureScene();
+}
+
+function pieceDropped() {
+    if (dragSnapshot && dragSnapshot.rest !== captureScene().rest) {
+        history.checkpoint(dragSnapshot);
+    }
+
+    dragSnapshot = null;
     room.save();
+}
 
-    // Enemies and doors next to squares that were just revealed (or hidden) appear (or disappear) for players
+$("undoButton").addEventListener("click", () => history.undo());
+$("redoButton").addEventListener("click", () => history.redo());
+
+/* DM: draws everything in the scene again and sends it all to the players. */
+function refreshScene() {
+    const game = room.game;
+
+    renderEnemies(game.enemies);
+    renderOthers(game.others);
+    renderNoteMarkers(game.noteMarkers);
+    renderDrawings(game.drawings);
+    renderAreaView();
+    renderList();
+
+    room.sendToPlayers({ type: "drawings", drawings: game.drawings });
     sendShared();
+    room.save();
 }
 
 /*
  * =========================================================
  * DM: WHAT PLAYERS GET TO SEE
- * Only enemies standing on revealed squares (without their health), the turn
- * order of what they can see, and doors next to revealed squares.
+ * Enemies (without their health), allies, events the DM hasn't hidden, the turn
+ * order of what they can see, and areas.
  * =========================================================
  */
 
-function isRevealedSquare(x, y) {
-    return Boolean(fog) && x >= 0 && y >= 0 && x < fog.columns && y < fog.rows && fog.isRevealed(x, y);
-}
-
 function visibleEnemies() {
     const enemies = room?.game.enemies ?? {};
-    const size = dmMap.gridSize;
 
     return Object.fromEntries(
         Object.entries(enemies)
-            .filter(([, enemy]) => isRevealedSquare(Math.floor(enemy.x / size), Math.floor(enemy.y / size)))
             .map(([id, enemy]) => [id, { x: enemy.x, y: enemy.y, number: enemy.number, name: enemyName(enemy) }])
     );
 }
 
-function dmDoors() {
-    return room?.game.doors ?? [];
-}
+function visibleOthers() {
+    const others = room?.game.others ?? {};
 
-/* A door shows for players when the DM has made it visible and a square next to it is revealed. */
-function doorVisible(door) {
-    if (!door.visible) {
-        return false;
-    }
-
-    const middleX = (door.a.x + door.b.x) / 2;
-    const middleY = (door.a.y + door.b.y) / 2;
-    const length = Math.hypot(door.b.x - door.a.x, door.b.y - door.a.y) || 1;
-
-    // Half a square to either side of the door
-    const sideX = -(door.b.y - door.a.y) / length / 2;
-    const sideY = (door.b.x - door.a.x) / length / 2;
-
-    const one = isRevealedSquare(Math.floor(middleX + sideX), Math.floor(middleY + sideY));
-    const other = isRevealedSquare(Math.floor(middleX - sideX), Math.floor(middleY - sideY));
-
-    return one || other;
+    return Object.fromEntries(
+        Object.entries(others)
+            .filter(([, other]) => other.type === "ally" || !other.hidden)
+            .map(([id, other]) => [id, {
+                name: other.name,
+                type: other.type,
+                token: other.token ?? null
+            }])
+    );
 }
 
 function sendShared(connection = null) {
@@ -409,23 +643,22 @@ function sendShared(connection = null) {
     }
 
     const enemies = visibleEnemies();
+    const others = visibleOthers();
     const initiative = room.game.initiative ?? {};
     const order = turnOrder().filter(key => {
         const [kind, id] = splitKey(key);
 
-        return kind === "player" || enemies[id];
+        return kind === "player" || (kind === "enemy" ? enemies[id] : others[id]);
     });
 
     room.sendToPlayers({ type: "enemies", enemies }, connection);
+    room.sendToPlayers({ type: "others", others }, connection);
     room.sendToPlayers({
         type: "order",
         order,
         initiative: Object.fromEntries(order.filter(key => key in initiative).map(key => [key, initiative[key]]))
     }, connection);
-    room.sendToPlayers({
-        type: "doors",
-        doors: dmDoors().filter(doorVisible).map(({ a, b }) => ({ a, b }))
-    }, connection);
+    room.sendToPlayers({ type: "areas", areas: room.game.areas ?? [] }, connection);
 }
 
 /*
@@ -440,6 +673,7 @@ function notePlaced(x, y) {
     }
 
     pickNote(title => {
+        checkpoint();
         room.game.noteMarkers.push({ id: newId(), x: Math.round(x), y: Math.round(y), title });
         room.save();
         renderNoteMarkers(room.game.noteMarkers);
@@ -459,32 +693,102 @@ function noteRemoved(id) {
         return;
     }
 
+    checkpoint();
     room.game.noteMarkers = room.game.noteMarkers.filter(marker => marker.id !== id);
     room.save();
     renderNoteMarkers(room.game.noteMarkers);
 }
 
-function doorsChanged() {
+/*
+ * =========================================================
+ * DM: TURNS
+ * Whose turn it is and the round are the DM's alone: players never get them.
+ * =========================================================
+ */
+
+function renderTurnBar() {
+    const game = room.game;
+    const started = Boolean(game.currentTurn);
+
+    $("roundLabel").textContent = started ? `Round ${game.round || 1}` : "Not started";
+    $("nextTurn").textContent = started ? "Next turn" : "Start";
+    $("prevTurn").disabled = !started || ((game.round || 1) <= 1 && turnOrder()[0] === game.currentTurn);
+    $("endCombat").disabled = !started;
+}
+
+/* step 1: the next in line (after the last, a new round starts); -1: back one. */
+function advanceTurn(step) {
+    if (!room || !isDM) {
+        return;
+    }
+
+    const game = room.game;
+    const order = turnOrder();
+
+    if (!order.length) {
+        return;
+    }
+
+    const index = order.indexOf(game.currentTurn);
+
+    if (index === -1) {
+        if (step < 0) {
+            return;
+        }
+
+        game.currentTurn = order[0];
+        game.round = Math.max(1, game.round || 0);
+    } else if (index + step >= order.length) {
+        game.currentTurn = order[0];
+        game.round = (game.round || 1) + 1;
+    } else if (index + step < 0) {
+        if ((game.round || 1) <= 1) {
+            return;
+        }
+
+        game.currentTurn = order[order.length - 1];
+        game.round -= 1;
+    } else {
+        game.currentTurn = order[index + step];
+    }
+
     room.save();
-    renderDoors(dmDoors());
-    sendShared();
+    renderList();
+    selectEntry(game.currentTurn);
 }
 
-function doorDrawn(a, b) {
-    if (room && isDM) {
-        // New doors start hidden from players
-        room.game.doors.push({ id: newId(), a, b, visible: false });
-        doorsChanged();
-    }
+function endCombat() {
+    room.game.currentTurn = null;
+    room.game.round = 0;
+    room.save();
+    renderList();
 }
 
-function doorClicked(id) {
-    const door = room?.game.doors.find(other => other.id === id);
+$("nextTurn").addEventListener("click", () => advanceTurn(1));
+$("prevTurn").addEventListener("click", () => advanceTurn(-1));
+$("endCombat").addEventListener("click", endCombat);
 
-    if (door) {
-        door.visible = !door.visible;
-        doorsChanged();
+/* An entry is about to go: if it was their turn, it's the next one's turn now. */
+function leaveTurnOrder(key) {
+    const game = room.game;
+    const order = turnOrder();
+
+    if (game.currentTurn === key) {
+        const index = order.indexOf(key);
+        const rest = order.filter(other => other !== key);
+
+        if (!rest.length) {
+            game.currentTurn = null;
+            game.round = 0;
+        } else if (index >= rest.length) {
+            game.currentTurn = rest[0];
+            game.round = (game.round || 1) + 1;
+        } else {
+            game.currentTurn = rest[index];
+        }
     }
+
+    delete game.initiative?.[key];
 }
 
 /*
@@ -499,10 +803,32 @@ function orderChanged() {
     sendShared();
 }
 
+/* An enemy, ally or event by its list key. */
+function pieceFor(key) {
+    const [kind, id] = splitKey(key);
+
+    if (kind === "enemy") {
+        return room.game.enemies[id];
+    }
+
+    return kind === "other" ? room.game.others[id] : null;
+}
+
+/* Enemies, allies or events changed: draw them again and tell the players. */
+function piecesChanged() {
+    renderEnemies(room.game.enemies);
+    renderOthers(room.game.others);
+    room.save();
+    renderList();
+    sendShared();
+}
+
 const listHandlers = {
     select: selectEntry,
 
     reorder(key, targetKey, after) {
+        checkpoint();
+
         const order = turnOrder().filter(other => other !== key);
 
         order.splice(order.indexOf(targetKey) + (after ? 1 : 0), 0, key);
@@ -511,6 +837,7 @@ const listHandlers = {
     },
 
     setInitiative(key, value) {
+        checkpoint();
         room.game.initiative ??= {};
 
         if (value === null) {
@@ -522,37 +849,106 @@ const listHandlers = {
         orderChanged();
     },
 
-    renameEnemy(id, name) {
-        const enemy = room.game.enemies[id];
+    rename(key, name) {
+        const piece = pieceFor(key);
 
-        if (enemy) {
-            enemy.name = name.slice(0, 30);
-            enemiesChanged();
+        if (piece) {
+            checkpoint();
+            piece.name = name.slice(0, 30);
+            piecesChanged();
         }
     },
 
-    // Enemy health is the DM's secret: saved and shown here, never sent to players
-    enemyHealth(id, change) {
-        const enemy = room.game.enemies[id];
+    // Health is the DM's secret: saved and shown here, never sent to players
+    health(key, change) {
+        const piece = pieceFor(key);
 
-        if (enemy) {
-            enemy.hp = clamp(enemy.hp + change, 0, enemy.maxHp);
+        if (piece?.maxHp) {
+            checkpoint();
+            piece.hp = clamp(piece.hp + change, 0, piece.maxHp);
             room.save();
             renderList();
         }
     },
 
-    // Like the character sheet: an enemy at full health stays at full health
-    enemyMaxHealth(id, value) {
-        const enemy = room.game.enemies[id];
+    // Like the character sheet: at full health stays at full health
+    maxHealth(key, value) {
+        const piece = pieceFor(key);
 
-        if (enemy) {
-            const wasAtFullHealth = enemy.hp === enemy.maxHp;
+        if (piece) {
+            checkpoint();
 
-            enemy.maxHp = value;
-            enemy.hp = wasAtFullHealth ? value : Math.min(enemy.hp, value);
+            const wasAtFullHealth = !piece.maxHp || piece.hp === piece.maxHp;
+
+            piece.maxHp = value;
+            piece.hp = wasAtFullHealth ? value : Math.min(piece.hp, value);
             room.save();
             renderList();
+        }
+    },
+
+    // The star: saves an enemy as a template, or (filled in) forgets that template
+    toggleTemplate(id) {
+        const enemy = room.game.enemies[id];
+
+        if (!enemy) {
+            return;
+        }
+
+        const existing = findTemplate(enemy);
+
+        if (existing) {
+            deleteTemplate(existing.id);
+            renderTemplateOptions();
+            renderList();
+            flashHint(`Deleted the template "${existing.name}".`);
+
+            return;
+        }
+
+        const template = saveEnemyTemplate({ name: templateName(enemy), maxHp: enemy.maxHp });
+
+        enemyTemplateId = template.id;
+        storageSet(ENEMY_TEMPLATE_KEY, template.id);
+        renderTemplateOptions();
+        renderList();
+        flashHint(`Saved the template "${template.name}" (${template.maxHp} HP). Pick it with the Enemy tool.`);
+    },
+
+    toggleToken(id) {
+        const other = room.game.others[id];
+
+        if (!other) {
+            return;
+        }
+
+        if (other.token) {
+            checkpoint();
+            other.token = null;
+            piecesChanged();
+        } else {
+            placingOther = id;
+            selectTool("place");
+            $("mapHint").textContent = `Click a square to put ${other.name}'s token there · Esc cancels`;
+        }
+    },
+
+    toggleHidden(id) {
+        const other = room.game.others[id];
+
+        if (other) {
+            checkpoint();
+            other.hidden = !other.hidden;
+            piecesChanged();
+        }
+    },
+
+    removeOther(id) {
+        if (room.game.others[id]) {
+            checkpoint();
+            leaveTurnOrder(`other:${id}`);
+            delete room.game.others[id];
+            piecesChanged();
         }
     }
 };
@@ -563,6 +959,8 @@ $("sortInitiative").addEventListener("click", () => {
         return;
     }
 
+    checkpoint();
+
     const initiative = room.game.initiative ?? {};
     const order = turnOrder();
     const withNumber = order.filter(key => initiative[key] !== undefined).sort((a, b) => initiative[b] - initiative[a]);
@@ -571,16 +969,171 @@ $("sortInitiative").addEventListener("click", () => {
     orderChanged();
 });
 
-function newId() {
-    return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+/*
+ * =========================================================
+ * DM: ALLIES AND EVENTS ("others")
+ * Allies are placed like enemies (the Ally tool) and have health; players see
+ * them. Events are added from the initiative list: a
+ * token and health are optional, and the DM can hide them from players.
+ * =========================================================
+ */
+
+// The ally or event whose token the DM is about to place (with the "place" tool)
+let placingOther = null;
+
+/* "Event 3" after "Event 1" and "Event 2": one more than the highest number after `prefix`. */
+function nextNumber(prefix, names) {
+    const start = `${prefix.toLowerCase()} `;
+    const numbers = names
+        .map(name => name.toLowerCase())
+        .filter(name => name.startsWith(start))
+        .map(name => Number(name.slice(start.length)) || 0);
+
+    return Math.max(0, ...numbers) + 1;
 }
 
-function enemiesChanged() {
-    renderEnemies(room.game.enemies);
-    room.save();
-    renderList();
-    sendShared();
+function otherNames(type) {
+    return Object.values(room.game.others).filter(other => other.type === type).map(other => other.name);
 }
+
+function allyPlaced(x, y) {
+    if (!room || !isDM) {
+        return;
+    }
+
+    checkpoint();
+
+    room.game.others[newId()] = {
+        name: `Ally ${nextNumber("Ally", otherNames("ally"))}`,
+        type: "ally",
+        hp: DEFAULT_ENEMY_HP,
+        maxHp: DEFAULT_ENEMY_HP,
+        token: { x, y },
+        hidden: false
+    };
+
+    piecesChanged();
+}
+
+$("addEventButton").addEventListener("click", () => {
+    if (!room || !isDM) {
+        return;
+    }
+
+    checkpoint();
+
+    room.game.others[newId()] = {
+        name: `Event ${nextNumber("Event", otherNames("event"))}`,
+        type: "event",
+        hp: null,
+        maxHp: null,
+        token: null,
+        hidden: false
+    };
+
+    piecesChanged();
+});
+
+function placed(x, y) {
+    const other = room?.game.others[placingOther];
+
+    if (other) {
+        checkpoint();
+        other.token = { x, y };
+
+        // An event's token starts out as the DM's secret (show it from its card)
+        if (other.type === "event") {
+            other.hidden = true;
+        }
+
+        piecesChanged();
+    }
+
+    selectTool(null);
+}
+
+function otherMoved(id, x, y, done) {
+    const other = room?.game.others[id];
+
+    if (!other?.token) {
+        return;
+    }
+
+    pieceDragging();
+    other.token = { x, y };
+    sendShared();
+
+    if (done) {
+        pieceDropped();
+    }
+}
+
+/* The × on a token: removes an ally (like an enemy), but only takes an event's token off the map. */
+function otherTokenRemoved(id) {
+    const other = room?.game.others[id];
+
+    if (other?.type === "ally") {
+        listHandlers.removeOther(id);
+    } else if (other?.token) {
+        checkpoint();
+        other.token = null;
+        piecesChanged();
+    }
+}
+
+/*
+ * =========================================================
+ * DM: ENEMIES AND ENEMY TEMPLATES
+ * =========================================================
+ */
+
+let enemyTemplateId = storageGet(ENEMY_TEMPLATE_KEY) ?? "";
+
+function renderTemplateOptions() {
+    const select = $("enemyTemplateSelect");
+    const templates = loadTemplates();
+
+    if (!templates.some(template => template.id === enemyTemplateId)) {
+        enemyTemplateId = "";
+    }
+
+    const option = (value, text) => {
+        const node = element("option", "", text);
+
+        node.value = value;
+
+        return node;
+    };
+
+    select.replaceChildren(
+        option("", `Enemy (${DEFAULT_ENEMY_HP} HP)`),
+        ...templates.map(template => option(template.id, `${template.name} (${template.maxHp} HP)`))
+    );
+    select.value = enemyTemplateId;
+
+    $("deleteTemplate").disabled = !enemyTemplateId;
+}
+
+$("enemyTemplateSelect").addEventListener("change", event => {
+    enemyTemplateId = event.target.value;
+    storageSet(ENEMY_TEMPLATE_KEY, enemyTemplateId);
+    renderTemplateOptions();
+});
+
+$("deleteTemplate").addEventListener("click", () => {
+    const template = loadTemplates().find(other => other.id === enemyTemplateId);
+
+    if (template && confirm(`Delete the enemy template "${template.name}"?`)) {
+        deleteTemplate(template.id);
+        renderTemplateOptions();
+
+        if (room && isDM) {
+            renderList();
+        }
+    }
+});
+
+renderTemplateOptions();
 
 function enemyPlaced(x, y) {
     if (!room) {
@@ -589,9 +1142,22 @@ function enemyPlaced(x, y) {
 
     const enemies = room.game.enemies;
     const number = Math.max(0, ...Object.values(enemies).map(enemy => enemy.number)) + 1;
+    const template = loadTemplates().find(other => other.id === enemyTemplateId);
+    const enemy = { x, y, number, name: `Enemy ${number}`, hp: DEFAULT_ENEMY_HP, maxHp: DEFAULT_ENEMY_HP };
 
-    enemies[newId()] = { x, y, number, name: `Enemy ${number}`, hp: DEFAULT_ENEMY_HP, maxHp: DEFAULT_ENEMY_HP };
-    enemiesChanged();
+    // From a template: "Goblin 1", "Goblin 2"... after the highest Goblin already there
+    if (template) {
+        Object.assign(enemy, {
+            name: `${template.name} ${nextNumber(template.name, Object.values(enemies).map(enemyName))}`,
+            hp: template.maxHp,
+            maxHp: template.maxHp,
+            template: template.name
+        });
+    }
+
+    checkpoint();
+    enemies[newId()] = enemy;
+    piecesChanged();
 }
 
 function enemyMoved(id, x, y, done) {
@@ -601,50 +1167,86 @@ function enemyMoved(id, x, y, done) {
         return;
     }
 
+    pieceDragging();
     enemy.x = x;
     enemy.y = y;
     sendShared();
 
     if (done) {
-        room.save();
+        pieceDropped();
     }
 }
 
 function enemyRemoved(id) {
     if (room?.game.enemies[id]) {
+        checkpoint();
+        leaveTurnOrder(`enemy:${id}`);
         delete room.game.enemies[id];
-        enemiesChanged();
+        piecesChanged();
     }
 }
 
-/* Drawings: freehand lines everyone sees (see drawings.js). */
+/*
+ * =========================================================
+ * DRAWINGS (see drawings.js): everyone draws. Players' lines go to the DM, who
+ * keeps them and passes them on to everybody (the player who drew it included).
+ * =========================================================
+ */
+
+const strokeOwner = stroke => stroke.owner ?? "dm";
+
+/* Players: false (with a hint) while there's nobody to send a drawing to. */
+function canReachDM() {
+    if (room.isConnected) {
+        return true;
+    }
+
+    flashHint("Not connected to the DM right now, so you can't draw.");
+
+    return false;
+}
+
 function strokeDrawn(line) {
     if (!room) {
         return;
     }
 
-    const stroke = { id: newId(), ...line };
+    const stroke = { id: newId(), ...line, owner: isDM ? "dm" : myId };
 
-    room.game.drawings.push(stroke);
+    if (!isDM) {
+        if (canReachDM()) {
+            shownDrawings = [...shownDrawings, stroke];
+            addStroke(stroke);
+            room.sendToHost({ type: "stroke", stroke });
+        }
+
+        return;
+    }
+
+    checkpoint();
+    room.game.drawings = [...room.game.drawings, stroke];
     addStroke(stroke);
     room.sendToPlayers({ type: "stroke", stroke });
     room.save();
 }
 
-/* The eraser removes drawings and doors it touches. */
-function erased(x, y, radius) {
+// One erasing drag is one step to undo; taken when it first erases something
+let eraseSnapshot = null;
+
+/* The eraser removes what it touches: any drawing for the DM, their own lines for players. */
+function erased(x, y, radius, first) {
     if (!room) {
         return;
     }
 
-    const size = dmMap.gridSize;
-    const doorsHit = room.game.doors.filter(door =>
-        strokeTouches({ width: size * 0.15, points: [[door.a.x * size, door.a.y * size], [door.b.x * size, door.b.y * size]] }, x, y, radius)
-    );
+    if (!isDM) {
+        eraseOwn(stroke => strokeTouches(stroke, x, y, radius));
 
-    if (doorsHit.length) {
-        room.game.doors = room.game.doors.filter(door => !doorsHit.includes(door));
-        doorsChanged();
+        return;
+    }
+
+    if (first) {
+        eraseSnapshot = captureScene();
     }
 
     const hit = room.game.drawings.filter(stroke => strokeTouches(stroke, x, y, radius)).map(stroke => stroke.id);
@@ -653,24 +1255,223 @@ function erased(x, y, radius) {
         return;
     }
 
+    if (eraseSnapshot) {
+        history.checkpoint(eraseSnapshot);
+        eraseSnapshot = null;
+    }
+
     room.game.drawings = room.game.drawings.filter(stroke => !hit.includes(stroke.id));
     removeStrokes(hit);
     room.sendToPlayers({ type: "erase", ids: hit });
     room.save();
 }
 
-$("clearDrawings").addEventListener("click", () => {
-    if (!room || room.game.drawings.length === 0) {
+/* Players: erases your own lines that match. */
+function eraseOwn(matches) {
+    const ids = shownDrawings.filter(stroke => strokeOwner(stroke) === myId && matches(stroke)).map(stroke => stroke.id);
+
+    if (ids.length && canReachDM()) {
+        shownDrawings = shownDrawings.filter(stroke => !ids.includes(stroke.id));
+        removeStrokes(ids);
+        room.sendToHost({ type: "erase", ids });
+    }
+}
+
+/* DM: a player drew or erased something. change(drawings) returns the new list. */
+function playerChangedDrawings(change) {
+    const patch = snapshot => snapshot && { ...snapshot, drawings: change(snapshot.drawings) };
+
+    room.game.drawings = change(room.game.drawings);
+    history.patch(patch);
+    dragSnapshot = patch(dragSnapshot);
+    eraseSnapshot = patch(eraseSnapshot);
+    room.save();
+}
+
+function playerDrew(playerId, data) {
+    const stroke = readStroke(data, playerId);
+
+    if (!stroke || room.game.drawings.some(other => other.id === stroke.id)) {
         return;
     }
 
+    playerChangedDrawings(drawings => [...drawings, stroke]);
+    addStroke(stroke);
+    room.sendToPlayers({ type: "stroke", stroke });
+}
+
+function playerErased(playerId, data) {
+    const wanted = new Set(Array.isArray(data) ? data : []);
+    const theirs = stroke => wanted.has(stroke.id) && strokeOwner(stroke) === playerId;
+    const ids = room.game.drawings.filter(theirs).map(stroke => stroke.id);
+
+    playerChangedDrawings(drawings => drawings.filter(stroke => !theirs(stroke)));
+    removeStrokes(ids);
+    room.sendToPlayers({ type: "erase", ids });
+}
+
+$("clearDrawings").addEventListener("click", () => {
+    if (!room) {
+        return;
+    }
+
+    if (!isDM) {
+        eraseOwn(() => true);
+
+        return;
+    }
+
+    if (room.game.drawings.length === 0) {
+        return;
+    }
+
+    checkpoint();
     room.game.drawings = [];
     renderDrawings([]);
     room.sendToPlayers({ type: "drawings", drawings: [] });
     room.save();
 });
 
-/* Players: the DM's enemies, turn order, doors and drawings. */
+/*
+ * =========================================================
+ * DM: AREA TEMPLATES (see areas.js)
+ * =========================================================
+ */
+
+let areaShape = AREA_SHAPES.includes(storageGet(AREA_SHAPE_KEY)) ? storageGet(AREA_SHAPE_KEY) : "circle";
+
+function updateAreaStyle() {
+    setAreaStyle(areaShape, DM_COLOR);
+
+    for (const button of document.querySelectorAll("#areaOptions [data-shape]")) {
+        button.classList.toggle("selected", button.dataset.shape === areaShape);
+    }
+}
+
+for (const button of document.querySelectorAll("#areaOptions [data-shape]")) {
+    button.addEventListener("click", () => {
+        areaShape = button.dataset.shape;
+        storageSet(AREA_SHAPE_KEY, areaShape);
+        updateAreaStyle();
+    });
+}
+
+updateAreaStyle();
+
+/* The DM gets a × on each area (while the Area tool is in use). */
+function renderAreaView() {
+    renderAreas(isDM ? room?.game.areas ?? [] : shownAreas, () => isDM);
+}
+
+function areasChanged() {
+    room.save();
+    renderAreaView();
+    sendShared();
+}
+
+function areaPlaced(shape) {
+    if (!room || !isDM) {
+        return;
+    }
+
+    checkpoint();
+    room.game.areas.push({ id: newId(), ...shape, color: DM_COLOR, owner: "dm" });
+    areasChanged();
+}
+
+function areaRemoved(id) {
+    if (room && isDM && room.game.areas.some(area => area.id === id)) {
+        checkpoint();
+        room.game.areas = room.game.areas.filter(area => area.id !== id);
+        areasChanged();
+    }
+}
+
+$("clearAreas").addEventListener("click", () => {
+    if (room && isDM && room.game.areas.length) {
+        checkpoint();
+        room.game.areas = [];
+        areasChanged();
+    }
+});
+
+/* Players: back to your own token. */
+function findMe() {
+    const token = room?.game.players[myId]?.token;
+
+    if (token) {
+        centerOn(token.x, token.y);
+    }
+}
+
+$("findMeButton").addEventListener("click", findMe);
+
+/*
+ * =========================================================
+ * PINGS (everyone)
+ * =========================================================
+ */
+
+let lastPing = 0;
+
+function pinged(x, y) {
+    if (!room) {
+        return;
+    }
+
+    const now = Date.now();
+
+    if (now - lastPing < PING_INTERVAL) {
+        return;
+    }
+
+    lastPing = now;
+
+    const ping = { x: Math.round(x), y: Math.round(y) };
+
+    if (isDM) {
+        showPing(ping.x, ping.y, DM_COLOR, "DM");
+        room.sendToPlayers({ type: "ping", ...ping, color: DM_COLOR, name: "DM" });
+    } else {
+        showPing(ping.x, ping.y, myColor(), room.game.players[myId]?.name ?? "");
+        room.sendToHost({ type: "ping", ...ping });
+    }
+}
+
+/* DM: a ping, line or erasing from a player, passed on to everyone. */
+function playerMessage(connection, message) {
+    const player = room?.game.players[connection.playerId];
+
+    if (!player) {
+        return;
+    }
+
+    if (message.type === "stroke") {
+        playerDrew(connection.playerId, message.stroke);
+    } else if (message.type === "erase") {
+        playerErased(connection.playerId, message.ids);
+    } else if (message.type === "ping") {
+        playerPinged(connection, player, message);
+    }
+}
+
+function playerPinged(connection, player, message) {
+    if (!Number.isFinite(message.x) || !Number.isFinite(message.y)) {
+        return;
+    }
+
+    const ping = { x: message.x, y: message.y, color: tokenColor(connection.playerId), name: player.name };
+
+    showPing(ping.x, ping.y, ping.color, ping.name);
+    room.broadcast({ type: "ping", ...ping }, connection);
+}
+
+/*
+ * =========================================================
+ * PLAYERS: WHAT THE DM SENDS
+ * =========================================================
+ */
+
 function dmMessage(message) {
     switch (message.type) {
         case "enemies":
@@ -679,49 +1480,161 @@ function dmMessage(message) {
             renderList();
             break;
 
+        case "others":
+            shownOthers = message.others ?? {};
+            renderOthers(shownOthers);
+            renderList();
+            break;
+
         case "order":
             sharedOrder = { order: message.order ?? [], initiative: message.initiative ?? {} };
             renderList();
             break;
 
-        case "doors":
-            renderDoors(message.doors ?? []);
+        case "areas":
+            shownAreas = Array.isArray(message.areas) ? message.areas : [];
+            renderAreaView();
             break;
 
         case "drawings":
-            renderDrawings(message.drawings ?? []);
+            shownDrawings = message.drawings ?? [];
+            renderDrawings(shownDrawings);
             break;
 
         case "stroke":
+            shownDrawings = [...shownDrawings.filter(stroke => stroke.id !== message.stroke.id), message.stroke];
             addStroke(message.stroke);
             break;
 
         case "erase":
-            removeStrokes(message.ids ?? []);
+            shownDrawings = shownDrawings.filter(stroke => !message.ids.includes(stroke.id));
+            removeStrokes(message.ids);
+            break;
+
+        case "ping":
+            if (Number.isFinite(message.x) && Number.isFinite(message.y)) {
+                showPing(message.x, message.y, String(message.color ?? DM_COLOR), String(message.name ?? ""));
+            }
             break;
     }
 }
 
-/* Shows the DM's map and starts making pictures of what's revealed. */
-function startDMMap() {
-    showDMMap(dmMap);
+/*
+ * =========================================================
+ * DM: BOARDS
+ * A room can have several boards, each with its own scene (see network.js). The
+ * one being shown lives at the top of the game; the others wait in game.scenes.
+ * =========================================================
+ */
 
+function sceneFields(source) {
+    return Object.fromEntries(SCENE_FIELDS.filter(field => field in source).map(field => [field, source[field]]));
+}
+
+/* Puts the scene being shown away, with where everyone's token was on it. */
+function stashScene() {
     const game = room.game;
 
-    // Revealed squares belong to one map
-    if (game.mapName !== dmMap.name) {
-        game.mapName = dmMap.name;
-        game.revealed = [];
+    if (!game.mapName) {
+        return;
     }
 
-    game.gridSize = dmMap.gridSize;
+    game.scenes ??= {};
+    game.scenes[game.mapName] = {
+        ...sceneFields(game),
+        tokens: Object.fromEntries(Object.entries(game.players).map(([id, player]) => [id, player.token]))
+    };
+}
+
+/* Brings out the scene of another board (empty if it's new). Returns where tokens were on it. */
+function unstashScene(name) {
+    const game = room.game;
+    const scene = game.scenes?.[name] ?? null;
+    const lastGridSize = game.gridSize;
+
+    for (const field of SCENE_FIELDS) {
+        delete game[field];
+    }
+
+    if (scene) {
+        // Scenes from when boards were map files didn't keep their grid size
+        Object.assign(game, { gridSize: lastGridSize }, sceneFields(scene));
+        delete game.scenes[name];
+    }
+
+    game.mapName = name;
+
+    return scene?.tokens ?? {};
+}
+
+/* Everything on the board: { left, top, right, bottom } (the middle of the board if it's empty). */
+function boardBounds() {
+    const game = room.game;
+    const bounds = { left: Infinity, top: Infinity, right: -Infinity, bottom: -Infinity };
+
+    const include = (x, y) => {
+        bounds.left = Math.min(bounds.left, x);
+        bounds.top = Math.min(bounds.top, y);
+        bounds.right = Math.max(bounds.right, x);
+        bounds.bottom = Math.max(bounds.bottom, y);
+    };
+
+    const pieces = [...Object.values(game.players), ...Object.values(game.others)].map(piece => piece.token).filter(Boolean);
+
+    for (const { x, y } of [...pieces, ...Object.values(game.enemies), ...game.areas]) {
+        include(x, y);
+    }
+
+    for (const stroke of game.drawings) {
+        for (const [x, y] of stroke.points) {
+            include(x, y);
+        }
+    }
+
+    return bounds.left === Infinity ? { left: 0, top: 0, right: 0, bottom: 0 } : bounds;
+}
+
+/* DM: shows a board of this room (a new, empty one if there's none with that name). */
+function startBoard(name) {
+    const game = room.game;
+    const waiting = []; // players who have never been on this board
+
+    if (game.mapName !== name) {
+        stashScene();
+
+        const tokens = unstashScene(name);
+
+        for (const [id, player] of Object.entries(game.players)) {
+            player.token = tokens[id] ?? null;
+
+            if (!player.token) {
+                waiting.push(player);
+            }
+        }
+    }
+
+    game.gridSize ??= BOARD_GRID_SIZE;
     game.enemies ??= {};
+    game.others ??= {};
     game.drawings ??= [];
+    game.areas ??= [];
     game.turnOrder ??= [];
     game.initiative ??= {};
-    game.doors ??= [];
+    game.currentTurn ??= null;
+    game.round ??= 0;
     game.noteMarkers ??= [];
-    delete game.secretDoors; // from when doors came from the map file
+
+    // From when boards were map files with hidden squares and doors
+    delete game.secretDoors;
+    delete game.doors;
+    delete game.revealed;
+
+    // Allies can't be hidden any more (only events can)
+    for (const other of Object.values(game.others)) {
+        if (other.type === "ally") {
+            other.hidden = false;
+        }
+    }
 
     // Enemies saved before they had names and health
     for (const enemy of Object.values(game.enemies)) {
@@ -730,44 +1643,184 @@ function startDMMap() {
         enemy.hp ??= enemy.maxHp;
     }
 
+    showBoard({ gridSize: game.gridSize, bounds: boardBounds() });
+
+    for (const player of waiting) {
+        player.token = spawnPoint();
+    }
+
     room.save();
+    history.clear();
+    dragSnapshot = null;
+    eraseSnapshot = null;
 
     renderEnemies(game.enemies);
+    renderOthers(game.others);
     renderDrawings(game.drawings);
-    renderDoors(dmDoors());
     renderNoteMarkers(game.noteMarkers);
-    renderList();
+    renderAreaView();
+    renderGame(game);
 
-    // Each picture goes to everyone as soon as it's ready, one message each (they can be a few hundred KB)
-    fog = new Fog(dmMap, game.revealed ?? [], picture => room?.sendBlocks([picture]));
-    renderFog(fog);
-
-    show($("dmTools"));
-    show($("sortInitiative"));
     setLibraryAvailable(true);
     selectTool(null);
+    refreshScenesWindow();
+}
+
+/* DM: everyone gets the board that's now being shown. */
+function showSceneToPlayers() {
+    room.resendGame();
+    sendShared();
+    room.sendToPlayers({ type: "drawings", drawings: room.game.drawings });
+}
+
+function boardNames() {
+    return [room.game.mapName, ...Object.keys(room.game.scenes ?? {})]
+        .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+}
+
+function switchBoard(name) {
+    startBoard(name);
+    showSceneToPlayers();
+}
+
+const sceneHandlers = {
+    names: boardNames,
+    activeName: () => room.game.mapName,
+
+    open(name) {
+        if (name !== room.game.mapName) {
+            switchBoard(name);
+        }
+    },
+
+    add() {
+        switchBoard(`Board ${nextNumber("Board", boardNames())}`);
+    },
+
+    rename(name, newName) {
+        if (boardNames().includes(newName)) {
+            throw new Error(`There's already a board called "${newName}".`);
+        }
+
+        const game = room.game;
+
+        if (game.mapName === name) {
+            game.mapName = newName;
+        } else {
+            game.scenes[newName] = game.scenes[name];
+            delete game.scenes[name];
+        }
+
+        room.save();
+    },
+
+    remove(name) {
+        delete room.game.scenes[name];
+        room.save();
+    },
+
+    exportSession,
+    importSession
+};
+
+$("scenesButton").addEventListener("click", () => openScenesWindow(sceneHandlers));
+
+/*
+ * =========================================================
+ * DM: SAVING AND LOADING A SESSION
+ * Everything in the room (all boards) and the enemy templates, in a file.
+ * =========================================================
+ */
+
+function exportSession() {
+    const data = {
+        format: SESSION_FORMAT,
+        version: 1,
+        room: room.code,
+        savedAt: new Date().toISOString(),
+        game: room.game,
+        enemyTemplates: loadTemplates()
+    };
+
+    const url = URL.createObjectURL(new Blob([JSON.stringify(data)], { type: "application/json" }));
+    const link = element("a");
+
+    link.href = url;
+    link.download = `spell-session-${room.code}-${data.savedAt.slice(0, 10)}.json`;
+    link.click();
+
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+async function importSession(file) {
+    let data;
+
+    try {
+        data = JSON.parse(await file.text());
+    } catch {
+        data = null;
+    }
+
+    if (data?.format !== SESSION_FORMAT || !data.game?.players) {
+        throw new Error("That isn't a saved session.");
+    }
+
+    if (!confirm("Replace everything in this room with the saved session? Save this one first if you want to keep it.")) {
+        return;
+    }
+
+    const game = data.game;
+
+    // Whoever is here now stays (with their own name and character); the rest start offline
+    for (const player of Object.values(game.players)) {
+        player.online = false;
+    }
+
+    for (const [id, player] of Object.entries(room.game.players)) {
+        game.players[id] = {
+            token: player.token,
+            ...game.players[id],
+            name: player.name,
+            summary: player.summary,
+            online: player.online
+        };
+    }
+
+    game.coordinates = "full";
+    mergeTemplates(data.enemyTemplates);
+    renderTemplateOptions();
+
+    room.game = game;
+    startBoard(game.mapName ?? FIRST_BOARD);
+    showSceneToPlayers();
 }
 
 /*
- * New players start next to each other near the middle of what's been revealed,
- * 4 per row. (The middle of the whole map would give its size away.)
+ * New players start on a free square next to the others, 4 per row, or in the
+ * middle of the DM's screen if they're the first.
  */
-function spawnPoint(count) {
-    const size = dmMap.gridSize;
-    const columns = Math.ceil(dmMap.width / size);
-    const revealed = fog?.revealedList() ?? room?.game.revealed ?? [];
+function spawnPoint() {
+    const size = room.game.gridSize;
+    const tokens = Object.values(room.game.players).map(player => player.token).filter(Boolean);
+    const start = tokens[0] ?? viewCenter();
+    const cell = ({ x, y }) => ({ x: Math.floor(x / size), y: Math.floor(y / size) });
 
-    let cellX = 2;
-    let cellY = 2;
+    const taken = new Set(tokens.map(token => {
+        const { x, y } = cell(token);
 
-    if (revealed.length) {
-        cellX = Math.round(revealed.reduce((sum, index) => sum + (index % columns), 0) / revealed.length);
-        cellY = Math.round(revealed.reduce((sum, index) => sum + Math.floor(index / columns), 0) / revealed.length);
+        return `${x},${y}`;
+    }));
+
+    const { x: startX, y: startY } = cell(start);
+    let count = 0;
+
+    while (taken.has(`${startX + count % 4},${startY + Math.floor(count / 4)}`)) {
+        count++;
     }
 
     return {
-        x: (cellX + (count % 4) - 1) * size + size / 2,
-        y: (cellY + Math.floor(count / 4)) * size + size / 2
+        x: (startX + count % 4) * size + size / 2,
+        y: (startY + Math.floor(count / 4)) * size + size / 2
     };
 }
 
@@ -775,14 +1828,18 @@ initMapView({
     tokenMoved(id, x, y) {
         room?.moveToken(id, x, y);
     },
-    areaDrawn,
     enemyPlaced,
+    allyPlaced,
     enemyMoved,
     enemyRemoved,
+    otherMoved,
+    otherTokenRemoved,
+    placed,
+    pinged,
+    areaPlaced,
+    areaRemoved,
     strokeDrawn,
     erased,
-    doorDrawn,
-    doorClicked,
     notePlaced,
     noteOpened,
     noteRemoved
@@ -825,6 +1882,9 @@ function enterRoom(code, isHost) {
     centeredOnMyToken = false;
     isDM = isHost; // set before the room exists: it renders straight away
 
+    // DM-only buttons and panels
+    document.body.classList.toggle("is-dm", isHost);
+
     room = new Room({
         code,
         isHost,
@@ -837,90 +1897,39 @@ function enterRoom(code, isHost) {
             game: renderGame,
             move: moveToken,
 
-            // DM: a player (re)joined, so send them everything that's revealed.
-            // Pictures still being made go to everyone when they're done.
+            // DM: a player (re)joined, so send them everything on the board
             playerJoined: connection => {
-                for (const picture of fog?.currentPictures() ?? []) {
-                    room.sendBlocks([picture], connection);
-                }
-
                 sendShared(connection);
                 room.sendToPlayers({ type: "drawings", drawings: room.game.drawings }, connection);
             },
 
-            // Player: pictures of revealed squares, and the DM's enemies, turn order, doors and drawings
-            blocks: showBlocks,
-            blocksReset: forgetDMState,
+            playerMessage,
+
+            // DM: the browser wouldn't store the room
+            saveFailed: () => setStatus("Not saved: browser storage is full. Save the session from Boards.", "error"),
+
+            // Player: a fresh copy of the board follows, and what the DM shares
+            boardReset: forgetDMState,
             dmMessage
         }
     });
 
     if (isHost) {
-        startDMMap();
+        startBoard(room.game.mapName ?? FIRST_BOARD);
+    } else {
+        // Start on Move, with its hint
+        selectTool(null);
     }
 }
 
-// Set when "Host" was clicked before a map was chosen: host as soon as it's loaded
-let pendingHostCode = null;
-
-/* The DM needs their map file before hosting. */
-function hostGame(code) {
-    if (!dmMap) {
-        pendingHostCode = code;
-        mapFileInput.click();
-
-        return;
-    }
-
-    enterRoom(code, true);
-}
-
-mapFileInput.addEventListener("change", async () => {
-    const file = mapFileInput.files[0];
-
-    mapFileInput.value = "";
-
-    if (!file) {
-        return;
-    }
-
-    lobbyMessage.textContent = "Loading the map…";
-
-    try {
-        dmMap = await importMapFile(file);
-        lobbyMessage.textContent = "";
-        showMapName();
-
-        if (pendingHostCode) {
-            enterRoom(pendingHostCode, true);
-        }
-    } catch (error) {
-        lobbyMessage.textContent = error.message;
-    } finally {
-        pendingHostCode = null;
-    }
-});
-
-$("chooseMapButton").addEventListener("click", () => {
-    pendingHostCode = null;
-    mapFileInput.click();
-});
-
-/* The map button shows which map is loaded (click it to pick another). */
-function showMapName() {
-    const button = $("chooseMapButton");
-
-    button.textContent = dmMap ? `Map: ${dmMap.name}` : "Choose map file";
-    button.title = dmMap
-        ? `${dmMap.name}, ${Math.round(dmMap.width / dmMap.gridSize)} × ${Math.round(dmMap.height / dmMap.gridSize)} squares. Click to choose another map.`
-        : "Choose the map (.dd2vtt or .uvtt file)";
-}
-
-$("hostButton").addEventListener("click", () => hostGame(newRoomCode()));
+$("hostButton").addEventListener("click", () => enterRoom(newRoomCode(), true));
 
 $("rehostButton").addEventListener("click", event => {
-    hostGame(event.currentTarget.dataset.code);
+    enterRoom(event.currentTarget.dataset.code, true);
 });
+
+// Changes are saved a moment later (see network.js): don't lose the last ones
+window.addEventListener("pagehide", () => room?.flushSave());
 
 $("joinForm").addEventListener("submit", event => {
     event.preventDefault();
@@ -949,24 +1958,27 @@ $("copyRoomCode").addEventListener("click", async () => {
     }, 1500);
 });
 
-/* Players: (re)joining, so a fresh copy of the map, enemies and order follows. */
+/* Players: (re)joining, or the DM changed boards, so a fresh copy of everything follows. */
 function forgetDMState() {
     clearMap();
     shownEnemies = {};
+    shownOthers = {};
+    shownAreas = [];
+    shownDrawings = [];
     sharedOrder = { order: [], initiative: {} };
+    centeredOnMyToken = false;
 }
 
 function leaveRoom() {
     room?.leave();
     room = null;
-    fog?.destroy();
-    fog = null;
     isDM = false;
 
     forgetDMState();
+    history.clear();
     selectTool(null);
-    hide($("dmTools"));
-    hide($("sortInitiative"));
+    document.body.classList.remove("is-dm");
+    closeWindow("scenes");
     setLibraryAvailable(false);
 
     renderGame({ players: {} });
@@ -987,7 +1999,7 @@ function showLobby() {
         // ignore
     }
 
-    // Offer to host your last room again (with its token positions and revealed squares)
+    // Offer to host your last room again (with its boards and token positions)
     const rehost = $("rehostButton");
 
     if (lastRoom?.isHost && loadSavedGame(lastRoom.code)) {
@@ -1000,14 +2012,8 @@ function showLobby() {
 
     roomCodeInput.value = lastRoom && !lastRoom.isHost ? lastRoom.code : "";
 
-    showMapName();
     show(lobbyOverlay);
     nameInput.focus();
 }
-
-loadStoredMap().then(map => {
-    dmMap = map;
-    showMapName();
-});
 
 showLobby();

@@ -4,6 +4,7 @@ import { renderSpellSlots } from "./spellSlots.js";
 import { renderInventory } from "./inventory.js";
 import "./spellcasting.js";
 import "./dicePanel.js";
+import "./diceSettings.js";
 import "./tiles.js";
 import "./overlays.js";
 

@@ -1,32 +1,14 @@
 import DiceBox from "@3d-dice/dice-box-threejs";
 import { $, show, hide } from "./dom.js";
-
-const DICE_COLORS = [
-    "#00ffcb",
-    "#ff6600",
-    "#1d66af",
-    "#7028ed",
-    "#c4c427",
-    "#d81128"
-];
+import { diceColorset, loadDiceStyle, DICE_FINISHES } from "./diceStyle.js";
 
 const animationOverlay = $("animationOverlay");
 
-function diceColorset(background) {
-    return {
-        background,
-        foreground: "#ffffff",
-        texture: "none",
-        material: "metal"
-    };
-}
-
-function randomDiceColor() {
-    return DICE_COLORS[Math.floor(Math.random() * DICE_COLORS.length)];
-}
-
 const diceBox = new DiceBox("#diceBox", {
-    theme_customColorset: diceColorset(DICE_COLORS[0]),
+    // Where the finishes' texture images are (see diceStyle.js)
+    assetPath: `${import.meta.env.BASE_URL}dice/`,
+
+    theme_customColorset: diceColorset(),
 
     gravity_multiplier: 350,
     strength: 0.5,
@@ -34,6 +16,33 @@ const diceBox = new DiceBox("#diceBox", {
     light_intensity: 1,
     baseScale: 100
 });
+
+/*
+ * The finish's material tweaks (see diceStyle.js), put on every die material
+ * the library makes. `adjust` is set before each roll.
+ */
+let adjust = null;
+
+const diceFactory = diceBox.DiceFactory;
+const createMaterials = diceFactory.createMaterials.bind(diceFactory);
+
+diceFactory.createMaterials = (...args) => {
+    const materials = createMaterials(...args);
+
+    if (adjust) {
+        for (const material of materials) {
+            if (typeof adjust === "function") {
+                adjust(material);
+            } else {
+                Object.assign(material, adjust);
+            }
+
+            material.needsUpdate = true;
+        }
+    }
+
+    return materials;
+};
 
 let diceBoxReady = false;
 
@@ -123,8 +132,22 @@ export async function rollDiceSets(notation) {
 
     show(animationOverlay);
 
+    // The player's dice style (see diceStyle.js); a random colour is picked again every roll
+    const style = loadDiceStyle();
+
+    adjust = DICE_FINISHES[style.finish].adjust ?? null;
+
+    if (DICE_FINISHES[style.finish].shadows === false) {
+        diceBox.disableShadows();
+    } else {
+        diceBox.enableShadows();
+    }
+
+    // The library remembers painted faces by their colour, and every two-tone swirl looks the same to it
+    diceFactory.materials_cache = {};
+
     await diceBox.updateConfig({
-        theme_customColorset: diceColorset(randomDiceColor())
+        theme_customColorset: diceColorset(style)
     });
 
     // The dice box only knows its real size once it's visible. DiceBox handles

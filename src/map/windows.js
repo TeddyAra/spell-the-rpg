@@ -4,6 +4,7 @@ import { element } from "../dom.js";
  * Floating windows on the map page: drag them by the title bar, resize them from
  * the bottom-right corner, close them with ×. Clicking a window brings it to the front.
  * Windows with `remember` keep their place and size between visits.
+ * Windows that aren't `resizable` keep their width and grow to fit what's in them.
  *
  * All windows live in one layer, so however many times they are brought to the
  * front, they stay under popups like the library search and the lobby.
@@ -89,10 +90,10 @@ function makeDraggable(win, handle, onMoved) {
 
 /*
  * Opens a window, or brings it to the front if one with this id is already open.
- *   id, title, content (element), width, height, remember, className
+ *   id, title, content (element), width, height, remember, resizable, className
  * Returns the window's body element.
  */
-export function openWindow({ id, title, content, width = 380, height = 320, remember = false, className = "" }) {
+export function openWindow({ id, title, content, width = 380, height = 320, remember = false, resizable = true, className = "" }) {
     if (openWindows.has(id)) {
         const existing = openWindows.get(id);
 
@@ -122,8 +123,15 @@ export function openWindow({ id, title, content, width = 380, height = 320, reme
 
     win.style.left = `${saved?.x ?? 90 + offset}px`;
     win.style.top = `${saved?.y ?? 80 + offset}px`;
-    win.style.width = `${Math.max(MIN_WIDTH, saved?.width ?? width)}px`;
-    win.style.height = `${Math.max(MIN_HEIGHT, saved?.height ?? height)}px`;
+
+    // A fixed size: only the place is remembered, and the height follows the content (see map.css)
+    if (resizable) {
+        win.style.width = `${Math.max(MIN_WIDTH, saved?.width ?? width)}px`;
+        win.style.height = `${Math.max(MIN_HEIGHT, saved?.height ?? height)}px`;
+    } else {
+        win.classList.add("fixed-size");
+        win.style.width = `${width}px`;
+    }
 
     windowLayer.appendChild(win);
     keepOnScreen(win);
@@ -140,7 +148,7 @@ export function openWindow({ id, title, content, width = 380, height = 320, reme
     makeDraggable(win, bar, remembered);
 
     // Resizing uses the browser's own corner handle (CSS resize); remember the new size
-    if (remember) {
+    if (remember && resizable) {
         new ResizeObserver(remembered).observe(win);
     }
 

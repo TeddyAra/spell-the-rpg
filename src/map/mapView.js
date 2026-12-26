@@ -1,30 +1,36 @@
 import { $, clamp, element } from "../dom.js";
-import { pathData } from "./drawings.js";
+import { pathData, simplify } from "./drawings.js";
+import { areaFromDrag, areaPath, areaLabel } from "./areas.js";
 import personIcon from "../../imgs/person.png";
 import enemyIcon from "../../imgs/enemy.png";
 
 /*
- * The shared map. Map coordinates are pixels of the full-resolution map.
+ * The shared board: an endless blank sheet with a grid. Positions are in board
+ * pixels (a grid square is gridSize of them) and can be negative.
  *
- * The DM sees the whole map with hidden squares dimmed, and has tools to
- * reveal / hide squares, place enemies, and draw / erase lines. Players only
- * see the pictures of revealed squares the DM sends them (see fog.js); they
- * don't know how big the map is. Everyone has a ruler and can show the doors.
+ * Everyone can draw, erase, measure and ping. The DM also has tools to place
+ * enemies, allies, areas and note shortcuts.
  *
  * Dragging moves the view (right or middle drag always does), dragging a token
  * moves it, and holding Shift snaps a token to the middle of a grid square.
  * While a tool is in use, tokens stay put: the tool gets the pointer instead.
+ * Alt+click or pressing and holding pings a spot for everyone.
  */
 
-const MAX_ZOOM = 2;       // 1 = one map pixel per screen pixel
+const MAX_ZOOM = 2;       // 1 = one board pixel per screen pixel
+const MIN_ZOOM = 0.1;
 const CENTER_ZOOM = 0.5;  // zoom used when jumping to a token
-const PLAYER_MIN_ZOOM = 0.1;
 const MOVE_SEND_INTERVAL = 50; // ms between token updates sent while dragging
+
+const LONG_PRESS_TIME = 550;   // ms to press and hold for a ping
+const LONG_PRESS_SLOP = 8;     // screen pixels the pointer may wander while holding
+const PING_TIME = 2200;        // ms a ping stays on screen
 
 // Drawn lines and the eraser keep the same size on screen at any zoom
 const STROKE_SCREEN_WIDTH = 5;
 const ERASER_SCREEN_RADIUS = 14;
 const STROKE_POINT_SPACING = 3; // screen pixels between recorded points
+const STROKE_TOLERANCE = 0.5;   // screen pixels a finished line may shift when it's simplified
 
 const FEET_PER_SQUARE = 5;
 
@@ -34,32 +40,31 @@ const SVG = "http://www.w3.org/2000/svg";
 
 const viewport = $("mapViewport");
 const world = $("mapWorld");
-const mapLayer = $("mapLayer");
-const fogCanvas = $("fogCanvas");
 const gridPath = $("gridPath");
 const drawLayer = $("drawLayer");
-const doorLayer = $("doorLayer");
-const doorHandles = $("doorHandles");
 const noteMarkerLayer = $("noteMarkers");
 const rulerLayer = $("rulerLayer");
 const rulerLabel = $("rulerLabel");
-const selectionBox = $("selectionBox");
 const tokenLayer = $("tokenLayer");
+const areaLayer = $("areaLayer");
+const areaHandles = $("areaHandles");
+const pingLayer = $("pingLayer");
 
 let view = { x: 0, y: 0, scale: 0.5 };
-let minZoom = PLAYER_MIN_ZOOM;
-
-// Known to the DM only; players don't know the map's size
-let mapSize = null;
 let gridSize = 128;
 
-// "ruler" (everyone), DM tools "reveal" | "hide" | "enemy" | "draw" | "erase" | "door" | "note", or null (just move around)
+// "ruler" / "ping" / "draw" / "erase" (everyone), DM tools "area" | "enemy" | "ally" | "note" | "place",
+// or null (just move around)
 let tool = null;
 let drawColor = "#ffffff";
+let areaShape = "circle";
+let areaColor = "#f5c542";
 let canEditEnemies = false;
 
-const tokens = new Map();  // "player:<id>" / "enemy:<id>" → token element
-const blocks = new Map();  // player: block key → { element, url, version }
+// DM: whose turn it is ("player:<id>", "enemy:<id>" or "other:<id>"), highlighted on the map
+let activeTokenKey = null;
+
+const tokens = new Map();  // "player:<id>" / "enemy:<id>" / "other:<id>" → token element
 const strokes = new Map(); // stroke id → <path>
 
 let callbacks = {
@@ -67,11 +72,15 @@ let callbacks = {
     enemyMoved() {},     // (id, x, y, done)          DM dragged an enemy
     enemyPlaced() {},    // (x, y)                    DM clicked with the enemy tool
     enemyRemoved() {},   // (id)                      DM clicked an enemy's ×
-    areaDrawn() {},      // (start, end, tool)        DM drew a reveal / hide box (grid squares)
-    strokeDrawn() {},    // ({ color, width, points }) DM finished a line
-    erased() {},         // (x, y, radius)            DM dragged the eraser here
-    doorDrawn() {},      // (a, b)                    DM drew a door (ends in grid squares)
-    doorClicked() {},    // (id)                      DM clicked a door (to show / hide it for players)
+    allyPlaced() {},     // (x, y)                    DM clicked with the ally tool
+    otherMoved() {},     // (id, x, y, done)          DM dragged an ally's or event's token
+    otherTokenRemoved() {}, // (id)                   DM clicked the × on an ally's or event's token
+    placed() {},         // (x, y)                    DM clicked with the place tool (middle of a square)
+    pinged() {},         // (x, y)                    someone Alt+clicked or pressed and held
+    areaPlaced() {},     // ({ shape, x, y, size, angle, width }) an area template was dragged out
+    areaRemoved() {},    // (id)                      the × on an area template was clicked
+    strokeDrawn() {},    // ({ color, width, points }) a line was finished
+    erased() {},         // (x, y, radius, first)     the eraser was dragged here (first: the drag just started)
     notePlaced() {},     // (x, y)                    DM clicked with the note tool
     noteOpened() {},     // (id)                      DM clicked a note shortcut
     noteRemoved() {}     // (id)                      DM clicked a note shortcut's ×
@@ -86,15 +95,12 @@ let callbacks = {
 function applyView() {
     world.style.transform = `translate(${view.x}px, ${view.y}px) scale(${view.scale})`;
     world.style.setProperty("--zoom", view.scale);
-}
-
-function fitScale() {
-    return Math.min(viewport.clientWidth / mapSize.width, viewport.clientHeight / mapSize.height);
+    renderGrid();
 }
 
 /* Zooms by `factor`, keeping the map point under (screenX, screenY) in place. */
 function zoomAt(factor, screenX, screenY) {
-    const scale = clamp(view.scale * factor, minZoom, MAX_ZOOM);
+    const scale = clamp(view.scale * factor, MIN_ZOOM, MAX_ZOOM);
     const mapX = (screenX - view.x) / view.scale;
     const mapY = (screenY - view.y) / view.scale;
 
@@ -106,16 +112,40 @@ export function zoomBy(factor) {
     zoomAt(factor, viewport.clientWidth / 2, viewport.clientHeight / 2);
 }
 
-/* Shows the whole map (DM only). */
-function fitMap() {
-    const scale = fitScale() * 0.95;
+// What to show once the page has a size (the board was opened in a hidden tab)
+let waitingToFit = null;
+
+/* Shows everything within bounds: { left, top, right, bottom }. */
+function fitView(bounds) {
+    const { clientWidth, clientHeight } = viewport;
+
+    if (!clientWidth || !clientHeight) {
+        waitingToFit = bounds;
+
+        return;
+    }
+
+    waitingToFit = null;
+
+    // Two squares of room on every side
+    const width = bounds.right - bounds.left + gridSize * 4;
+    const height = bounds.bottom - bounds.top + gridSize * 4;
+    const scale = clamp(Math.min(clientWidth / width, clientHeight / height), MIN_ZOOM, CENTER_ZOOM);
 
     view = {
         scale,
-        x: (viewport.clientWidth - mapSize.width * scale) / 2,
-        y: (viewport.clientHeight - mapSize.height * scale) / 2
+        x: clientWidth / 2 - (bounds.left + bounds.right) / 2 * scale,
+        y: clientHeight / 2 - (bounds.top + bounds.bottom) / 2 * scale
     };
     applyView();
+}
+
+/* The board point in the middle of the screen. */
+export function viewCenter() {
+    return {
+        x: (viewport.clientWidth / 2 - view.x) / view.scale,
+        y: (viewport.clientHeight / 2 - view.y) / view.scale
+    };
 }
 
 /* Smoothly moves the view so the map point (x, y) is in the middle. */
@@ -153,12 +183,12 @@ viewport.addEventListener("contextmenu", event => event.preventDefault());
 /*
  * =========================================================
  * POINTER INPUT
- * pan, pinch-zoom, dragging tokens, and the DM's tools
+ * pan, pinch-zoom, dragging tokens, and the tools
  * =========================================================
  */
 
 const pointers = new Map(); // pointerId → { x, y }
-let gesture = null;         // { kind: "pan" | "pinch" | "token" | "area" | "stroke" | "erase" | "ruler" | "doorLine", ... }
+let gesture = null;         // { kind: "pan" | "pinch" | "token" | "stroke" | "erase" | "ruler" | "template", ... }
 
 function snapToGrid(value) {
     return Math.floor(value / gridSize) * gridSize + gridSize / 2;
@@ -168,31 +198,27 @@ function cellAt(point) {
     return { x: Math.floor(point.x / gridSize), y: Math.floor(point.y / gridSize) };
 }
 
-/* A point in grid squares (not rounded). */
-function inSquares(point) {
-    return { x: point.x / gridSize, y: point.y / gridSize };
-}
-
 const toHalf = value => Math.round(value * 2) / 2;
-
-/*
- * A door from `from` to `to` (in grid squares): it lies on the grid line nearest to where it
- * started, running straight across or straight down, with its ends in half-square steps.
- */
-function doorAlongGrid(from, to) {
-    if (Math.abs(to.x - from.x) >= Math.abs(to.y - from.y)) {
-        const y = Math.round(from.y);
-
-        return { start: { x: toHalf(from.x), y }, end: { x: toHalf(to.x), y } };
-    }
-
-    const x = Math.round(from.x);
-
-    return { start: { x, y: toHalf(from.y) }, end: { x, y: toHalf(to.y) } };
-}
 
 function startPan(pointer) {
     gesture = { kind: "pan", startX: pointer.x, startY: pointer.y, viewX: view.x, viewY: view.y };
+}
+
+/* Pressing and holding without moving pings the spot. */
+function startLongPress(pointer) {
+    const pan = gesture;
+
+    pan.pressTimer = setTimeout(() => {
+        if (gesture === pan && pointers.size === 1) {
+            const spot = toMap(pointer.x, pointer.y);
+
+            callbacks.pinged(spot.x, spot.y);
+        }
+    }, LONG_PRESS_TIME);
+}
+
+function cancelLongPress() {
+    clearTimeout(gesture?.pressTimer);
 }
 
 function startPinch() {
@@ -208,27 +234,20 @@ function startPinch() {
     };
 }
 
-function showSelection(start, end) {
-    const x = Math.min(start.x, end.x);
-    const y = Math.min(start.y, end.y);
-
-    selectionBox.style.left = `${x * gridSize}px`;
-    selectionBox.style.top = `${y * gridSize}px`;
-    selectionBox.style.width = `${(Math.abs(end.x - start.x) + 1) * gridSize}px`;
-    selectionBox.style.height = `${(Math.abs(end.y - start.y) + 1) * gridSize}px`;
-    selectionBox.dataset.mode = tool;
-    selectionBox.classList.remove("hidden");
-}
-
-/* A token the pointer can grab: players' tokens, and enemies for the DM. */
+/* A token the pointer can grab: players' tokens, and enemies, allies and events for the DM. */
 function grabbableToken(target) {
     const token = target.closest(".token");
 
-    if (!token || (token.dataset.kind === "enemy" && !canEditEnemies)) {
+    if (!token || (token.dataset.kind !== "player" && !canEditEnemies)) {
         return null;
     }
 
     return token;
+}
+
+/* How thick a line drawn at this zoom is, in board pixels. */
+function markerWidth() {
+    return Math.round(STROKE_SCREEN_WIDTH / view.scale);
 }
 
 function startTool(event) {
@@ -243,41 +262,49 @@ function startTool(event) {
             break;
         }
 
-        case "reveal":
-        case "hide": {
-            const cell = cellAt(point);
-
-            gesture = { kind: "area", start: cell, end: cell };
-            showSelection(cell, cell);
-            break;
-        }
-
-        case "door": {
-            const from = inSquares(point);
-            const preview = document.createElementNS(SVG, "g");
-
-            preview.setAttribute("class", "door-preview");
-            preview.innerHTML = `<line class="door-casing" /><line class="door-line" />`;
-            doorLayer.appendChild(preview);
-
-            gesture = { kind: "doorLine", from, ...doorAlongGrid(from, from), preview };
-            showDoorPreview();
-            break;
-        }
-
         case "note":
             callbacks.notePlaced(point.x, point.y);
             gesture = null;
             break;
+
+        case "ping":
+            callbacks.pinged(point.x, point.y);
+            gesture = null;
+            break;
+
+        case "place":
+            callbacks.placed(snapToGrid(point.x), snapToGrid(point.y));
+            gesture = null;
+            break;
+
+        case "area": {
+            // Areas start on a square's corner or middle
+            const start = { x: toHalf(point.x / gridSize) * gridSize, y: toHalf(point.y / gridSize) * gridSize };
+            const preview = document.createElementNS(SVG, "path");
+
+            preview.setAttribute("class", "area-shape preview");
+            preview.setAttribute("stroke-width", markerWidth());
+            preview.style.setProperty("--area-color", areaColor);
+            areaLayer.appendChild(preview);
+
+            gesture = { kind: "template", start, area: null, preview };
+            showAreaPreview(point);
+            break;
+        }
 
         case "enemy":
             callbacks.enemyPlaced(snapToGrid(point.x), snapToGrid(point.y));
             gesture = null;
             break;
 
+        case "ally":
+            callbacks.allyPlaced(snapToGrid(point.x), snapToGrid(point.y));
+            gesture = null;
+            break;
+
         case "draw": {
             const preview = document.createElementNS(SVG, "path");
-            const width = Math.round(STROKE_SCREEN_WIDTH / view.scale);
+            const width = markerWidth();
 
             preview.setAttribute("stroke", drawColor);
             preview.setAttribute("stroke-width", width);
@@ -290,11 +317,12 @@ function startTool(event) {
 
         case "erase":
             gesture = { kind: "erase", last: point };
-            callbacks.erased(point.x, point.y, ERASER_SCREEN_RADIUS / view.scale);
+            callbacks.erased(point.x, point.y, ERASER_SCREEN_RADIUS / view.scale, true);
             break;
 
         default:
             startPan(pointers.get(event.pointerId));
+            startLongPress(pointers.get(event.pointerId));
     }
 }
 
@@ -305,11 +333,35 @@ viewport.addEventListener("pointerdown", event => {
         return;
     }
 
-    // DM: the × on an enemy
+    // Alt+click: ping
+    if (event.altKey && (!isMouse || event.button === 0)) {
+        const spot = toMap(event.clientX, event.clientY);
+
+        callbacks.pinged(spot.x, spot.y);
+
+        return;
+    }
+
+    // DM: the × on an enemy (removes it), or on an ally's or event's token (removes just the token)
     const remove = event.target.closest(".token-remove");
 
     if (remove && canEditEnemies && (!isMouse || event.button === 0)) {
-        callbacks.enemyRemoved(remove.closest(".token").dataset.id);
+        const token = remove.closest(".token");
+
+        if (token.dataset.kind === "enemy") {
+            callbacks.enemyRemoved(token.dataset.id);
+        } else {
+            callbacks.otherTokenRemoved(token.dataset.id);
+        }
+
+        return;
+    }
+
+    // The × on an area template (shown while the Area tool is in use)
+    const areaRemove = event.target.closest(".area-remove");
+
+    if (areaRemove && (!isMouse || event.button === 0)) {
+        callbacks.areaRemoved(areaRemove.dataset.area);
 
         return;
     }
@@ -327,15 +379,6 @@ viewport.addEventListener("pointerdown", event => {
         return;
     }
 
-    // DM: the eye button on a door (shows or hides it for players)
-    const eye = event.target.closest(".door-eye");
-
-    if (eye && canEditEnemies && (!isMouse || event.button === 0)) {
-        callbacks.doorClicked(eye.dataset.door);
-
-        return;
-    }
-
     pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
 
     try {
@@ -345,6 +388,7 @@ viewport.addEventListener("pointerdown", event => {
     }
 
     if (pointers.size === 2) {
+        cancelLongPress();
         endTokenDrag(false);
         cancelToolGesture();
         startPinch();
@@ -368,7 +412,7 @@ viewport.addEventListener("pointerdown", event => {
         gesture = {
             kind: "token",
             id: token.dataset.id,
-            isEnemy: token.dataset.kind === "enemy",
+            tokenKind: token.dataset.kind,
             element: token,
             offsetX: position.x - Number(token.dataset.x),
             offsetY: position.y - Number(token.dataset.y),
@@ -382,12 +426,14 @@ viewport.addEventListener("pointerdown", event => {
 });
 
 function reportTokenMove(done) {
-    const { id, isEnemy, element: token } = gesture;
+    const { id, tokenKind, element: token } = gesture;
     const x = Number(token.dataset.x);
     const y = Number(token.dataset.y);
 
-    if (isEnemy) {
+    if (tokenKind === "enemy") {
         callbacks.enemyMoved(id, x, y, done);
+    } else if (tokenKind === "other") {
+        callbacks.otherMoved(id, x, y, done);
     } else {
         callbacks.tokenMoved(id, x, y);
     }
@@ -404,6 +450,10 @@ viewport.addEventListener("pointermove", event => {
 
     switch (gesture?.kind) {
         case "pan":
+            if (Math.hypot(event.clientX - gesture.startX, event.clientY - gesture.startY) > LONG_PRESS_SLOP) {
+                cancelLongPress();
+            }
+
             view.x = gesture.viewX + event.clientX - gesture.startX;
             view.y = gesture.viewY + event.clientY - gesture.startY;
             applyView();
@@ -415,7 +465,7 @@ viewport.addEventListener("pointermove", event => {
             }
 
             const [a, b] = [...pointers.values()];
-            const scale = clamp(gesture.scale * Math.hypot(a.x - b.x, a.y - b.y) / gesture.distance, minZoom, MAX_ZOOM);
+            const scale = clamp(gesture.scale * Math.hypot(a.x - b.x, a.y - b.y) / gesture.distance, MIN_ZOOM, MAX_ZOOM);
             const midX = (a.x + b.x) / 2 - gesture.rect.left;
             const midY = (a.y + b.y) / 2 - gesture.rect.top;
 
@@ -424,29 +474,29 @@ viewport.addEventListener("pointermove", event => {
             break;
         }
 
-        case "area":
-            gesture.end = cellAt(point());
-            showSelection(gesture.start, gesture.end);
-            break;
-
         case "ruler":
             gesture.end = cellAt(point());
             showRuler(gesture.start, gesture.end);
             break;
 
-        case "doorLine":
-            Object.assign(gesture, doorAlongGrid(gesture.from, inSquares(point())));
-            showDoorPreview();
+        case "template":
+            showAreaPreview(point());
             break;
 
         case "stroke": {
-            const { x, y } = point();
-            const [lastX, lastY] = gesture.points[gesture.points.length - 1];
+            // Fast lines: use the positions the browser bundled into this event too
+            const bundled = event.getCoalescedEvents?.() ?? [];
 
-            if (Math.hypot(x - lastX, y - lastY) * view.scale >= STROKE_POINT_SPACING) {
-                gesture.points.push([Math.round(x), Math.round(y)]);
-                gesture.preview.setAttribute("d", pathData(gesture.points));
+            for (const { clientX, clientY } of bundled.length ? bundled : [event]) {
+                const { x, y } = toMap(clientX, clientY);
+                const [lastX, lastY] = gesture.points[gesture.points.length - 1];
+
+                if (Math.hypot(x - lastX, y - lastY) * view.scale >= STROKE_POINT_SPACING) {
+                    gesture.points.push([Math.round(x), Math.round(y)]);
+                }
             }
+
+            gesture.preview.setAttribute("d", pathData(gesture.points));
             break;
         }
 
@@ -472,11 +522,6 @@ viewport.addEventListener("pointermove", event => {
             const position = point();
             let x = position.x - gesture.offsetX;
             let y = position.y - gesture.offsetY;
-
-            if (mapSize) {
-                x = clamp(x, 0, mapSize.width);
-                y = clamp(y, 0, mapSize.height);
-            }
 
             if (event.shiftKey) {
                 x = snapToGrid(x);
@@ -513,45 +558,39 @@ function endTokenDrag(snap) {
     gesture = null;
 }
 
-/* Stops a box or line without using it (e.g. a second finger touched down). */
+/* Stops an area or line without using it (e.g. a second finger touched down). */
 function cancelToolGesture() {
-    if (gesture?.kind === "doorLine") {
+    if (gesture?.kind === "template") {
         gesture.preview.remove();
+        hideRuler();
         gesture = null;
     }
 
-    if (gesture?.kind === "area") {
-        selectionBox.classList.add("hidden");
-    } else if (gesture?.kind === "stroke") {
+    if (gesture?.kind === "stroke") {
         gesture.preview.remove();
     }
 
-    if (["area", "stroke", "erase"].includes(gesture?.kind)) {
+    if (["stroke", "erase"].includes(gesture?.kind)) {
         gesture = null;
     }
 }
 
 function endToolGesture() {
-    if (gesture?.kind === "doorLine") {
-        const { start, end } = gesture;
+    if (gesture?.kind === "template") {
+        const { area } = gesture;
 
         cancelToolGesture();
 
-        if (start.x !== end.x || start.y !== end.y) {
-            callbacks.doorDrawn(start, end);
+        if (area) {
+            callbacks.areaPlaced({ ...area, width: markerWidth() });
         }
     } else if (gesture?.kind === "ruler") {
         gesture = null; // the measurement stays on screen until the next one
-    } else if (gesture?.kind === "area") {
-        const { start, end } = gesture;
-
-        cancelToolGesture();
-        callbacks.areaDrawn(start, end, tool);
     } else if (gesture?.kind === "stroke") {
         const { points, width } = gesture;
 
         cancelToolGesture();
-        callbacks.strokeDrawn({ color: drawColor, width, points });
+        callbacks.strokeDrawn({ color: drawColor, width, points: simplify(points, STROKE_TOLERANCE / view.scale) });
     } else {
         cancelToolGesture();
     }
@@ -561,6 +600,8 @@ function onPointerEnd(event) {
     if (!pointers.delete(event.pointerId)) {
         return;
     }
+
+    cancelLongPress();
 
     endTokenDrag(event.shiftKey);
     endToolGesture();
@@ -576,8 +617,12 @@ function onPointerEnd(event) {
 viewport.addEventListener("pointerup", onPointerEnd);
 viewport.addEventListener("pointercancel", onPointerEnd);
 
-/* "ruler", the DM tools "reveal", "hide", "enemy", "draw", "erase", or null to just move around. */
+/* "ruler", "area", the DM tools (see `tool`), or null to just move around. */
 export function setTool(name) {
+    if (gesture?.kind === "template") {
+        cancelToolGesture();
+    }
+
     tool = name;
     viewport.dataset.tool = name ?? "";
 
@@ -619,95 +664,83 @@ function hideRuler() {
 
 /*
  * =========================================================
- * DOORS
+ * AREA TEMPLATES (see areas.js)
  * =========================================================
  */
 
-function setLine(line, a, b) {
-    line.setAttribute("x1", a.x * gridSize);
-    line.setAttribute("y1", a.y * gridSize);
-    line.setAttribute("x2", b.x * gridSize);
-    line.setAttribute("y2", b.y * gridSize);
+/* The area being dragged out, with its size where the ruler's label goes. */
+function showAreaPreview(to) {
+    const area = areaFromDrag(areaShape, gesture.start, to, gridSize);
+    const moved = Math.hypot(to.x - gesture.start.x, to.y - gesture.start.y) * view.scale > 6;
+
+    gesture.area = moved ? area : null;
+    gesture.preview.setAttribute("d", moved ? areaPath(area, gridSize) : "");
+
+    rulerLabel.textContent = areaLabel(area);
+    rulerLabel.style.left = `${to.x}px`;
+    rulerLabel.style.top = `${to.y}px`;
+    rulerLabel.classList.toggle("hidden", !moved);
 }
 
-/* The door the DM is drawing */
-function showDoorPreview() {
-    for (const line of gesture.preview.querySelectorAll("line")) {
-        setLine(line, gesture.start, gesture.end);
-    }
+/* What new areas look like: "circle" | "cone" | "line" | "square", in the placer's colour. */
+export function setAreaStyle(shape, color) {
+    areaShape = shape;
+    areaColor = color;
 }
 
-const EYE_OPEN = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg>`;
-const EYE_CLOSED = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/><path d="M4 4l16 16"/></svg>`;
+// Areas from before they had a width of their own: a line drawn at the usual zoom
+const DEFAULT_AREA_WIDTH = STROKE_SCREEN_WIDTH / CENTER_ZOOM;
 
-/*
- * DM: hovering a door shows an eye button in its middle, to show or hide it for players.
- * The hover area lies under the tokens, so a token in a doorway can still be grabbed.
- */
-function doorHandle(door) {
-    const handle = element("div", "door-handle");
-    const eye = element("button", "door-eye");
+/* areas: see areas.js. canRemove(area) says who gets a × (shown while the Area tool is in use). */
+export function renderAreas(areas, canRemove = () => false) {
+    areaLayer.replaceChildren(...areas.map(area => {
+        const path = document.createElementNS(SVG, "path");
 
-    const x1 = Math.min(door.a.x, door.b.x) * gridSize;
-    const y1 = Math.min(door.a.y, door.b.y) * gridSize;
-    const x2 = Math.max(door.a.x, door.b.x) * gridSize;
-    const y2 = Math.max(door.a.y, door.b.y) * gridSize;
-    const reach = gridSize * 0.35; // how far from the door line the hover area goes
+        path.setAttribute("class", "area-shape");
+        path.setAttribute("d", areaPath(area, gridSize));
+        path.setAttribute("stroke-width", area.width ?? DEFAULT_AREA_WIDTH);
+        path.style.setProperty("--area-color", area.color);
 
-    handle.style.left = `${x1 - reach}px`;
-    handle.style.top = `${y1 - reach}px`;
-    handle.style.width = `${x2 - x1 + reach * 2}px`;
-    handle.style.height = `${y2 - y1 + reach * 2}px`;
+        return path;
+    }));
 
-    eye.dataset.door = door.id;
-    eye.innerHTML = door.visible ? EYE_OPEN : EYE_CLOSED;
-    eye.title = door.visible
-        ? "Players can see this door. Click to hide it from them."
-        : "Hidden from players. Click to show it to them.";
-    eye.setAttribute("aria-label", eye.title);
+    areaHandles.replaceChildren(...areas.map(area => {
+        const handle = element("div", "area-handle");
 
-    handle.appendChild(eye);
+        handle.style.left = `${area.x}px`;
+        handle.style.top = `${area.y}px`;
+        handle.append(element("span", "area-size", areaLabel(area)));
 
-    return handle;
-}
+        if (canRemove(area)) {
+            const remove = element("button", "area-remove", "×");
 
-/*
- * doors: [{ id, a: { x, y }, b: { x, y }, visible }] with ends in grid squares.
- * The DM sees all doors (the ones players can't see are faint and dashed) and
- * gets an eye button on each; players only get the doors the DM shares.
- */
-export function renderDoors(doors) {
-    doorHandles.replaceChildren(...(canEditEnemies ? doors.map(doorHandle) : []));
-
-    doorLayer.replaceChildren(...doors.map(door => {
-        const group = document.createElementNS(SVG, "g");
-        const coordinates = {
-            x1: door.a.x * gridSize,
-            y1: door.a.y * gridSize,
-            x2: door.b.x * gridSize,
-            y2: door.b.y * gridSize
-        };
-
-        group.classList.toggle("invisible", door.visible === false);
-
-        for (const className of ["door-casing", "door-line"]) {
-            const line = document.createElementNS(SVG, "line");
-
-            line.setAttribute("class", className);
-
-            for (const [name, value] of Object.entries(coordinates)) {
-                line.setAttribute(name, value);
-            }
-
-            group.appendChild(line);
+            remove.dataset.area = area.id;
+            remove.title = "Remove this area";
+            remove.setAttribute("aria-label", `Remove this ${area.shape}`);
+            handle.append(remove);
         }
 
-        return group;
+        return handle;
     }));
 }
 
-export function setDoorsVisible(visible) {
-    world.classList.toggle("show-doors", visible);
+/*
+ * =========================================================
+ * PINGS
+ * =========================================================
+ */
+
+/* A ring that flashes on the map for a moment. */
+export function showPing(x, y, color, label) {
+    const ping = element("div", "ping");
+
+    ping.style.left = `${x}px`;
+    ping.style.top = `${y}px`;
+    ping.style.setProperty("--ping-color", color);
+    ping.append(element("span", "ping-ring"), element("span", "ping-ring second"), element("span", "ping-label", label));
+
+    pingLayer.appendChild(ping);
+    setTimeout(() => ping.remove(), PING_TIME);
 }
 
 /*
@@ -746,198 +779,49 @@ export function areNoteMarkersVisible() {
     return world.classList.contains("show-notes");
 }
 
-export function areDoorsVisible() {
-    return world.classList.contains("show-doors");
-}
-
 export function setDrawColor(color) {
     drawColor = color;
 }
 
 /*
  * =========================================================
- * THE MAP: DM
+ * THE BOARD
  * =========================================================
  */
 
-let dmImageUrl = null;
-
-/* Shows the whole map (DM). map: { width, height, gridSize, image: Blob } */
-export function showDMMap(map) {
+/* DM: opens a board (still empty), with the view on bounds (see fitView). */
+export function showBoard({ gridSize: size, bounds }) {
     clearMap();
+    setGridSize(size);
 
-    mapSize = { width: map.width, height: map.height };
-    gridSize = map.gridSize;
     canEditEnemies = true;
-
-    world.style.width = `${map.width}px`;
-    world.style.height = `${map.height}px`;
-    world.style.setProperty("--grid-size", `${gridSize}px`);
     world.classList.add("dm");
 
-    dmImageUrl = URL.createObjectURL(map.image);
-
-    const image = element("img", "dm-map");
-
-    image.src = dmImageUrl;
-    image.alt = "";
-    image.draggable = false;
-
-    mapLayer.appendChild(image);
-
-    minZoom = fitScale() / 2;
-    fitMap();
-    renderGrid();
+    fitView(bounds);
 }
-
-/* Dims the squares players can't see (DM). fog: see fog.js */
-export function renderFog(fog) {
-    fogCanvas.width = fog.columns;
-    fogCanvas.height = fog.rows;
-    fogCanvas.style.width = `${fog.columns * gridSize}px`;
-    fogCanvas.style.height = `${fog.rows * gridSize}px`;
-
-    const context = fogCanvas.getContext("2d");
-
-    context.clearRect(0, 0, fog.columns, fog.rows);
-    context.fillStyle = "#000";
-
-    for (let y = 0; y < fog.rows; y++) {
-        for (let x = 0; x < fog.columns; x++) {
-            if (!fog.isRevealed(x, y)) {
-                context.fillRect(x, y, 1, 1);
-            }
-        }
-    }
-}
-
-/*
- * =========================================================
- * THE MAP: PLAYERS
- * =========================================================
- */
 
 export function setGridSize(size) {
     if (size > 0 && size !== gridSize) {
         gridSize = size;
         world.style.setProperty("--grid-size", `${gridSize}px`);
-        renderGrid();
+        renderGrid(true);
     }
 }
 
-function removeBlock(key) {
-    const block = blocks.get(key);
-
-    if (block) {
-        block.element.remove();
-        URL.revokeObjectURL(block.url);
-        blocks.delete(key);
-    }
-}
-
-/* Players: which grid squares a picture shows ("x,y"), read from its transparency. */
-async function squaresInPicture(block, blob) {
-    const bitmap = await createImageBitmap(blob);
-    const canvas = document.createElement("canvas");
-    const context = canvas.getContext("2d", { willReadFrequently: true });
-
-    canvas.width = bitmap.width;
-    canvas.height = bitmap.height;
-    context.drawImage(bitmap, 0, 0);
-    bitmap.close();
-
-    const squares = [];
-
-    for (let y = 0; y < block.height; y += gridSize) {
-        for (let x = 0; x < block.width; x += gridSize) {
-            const middleX = Math.min(x + gridSize / 2, block.width - 1);
-            const middleY = Math.min(y + gridSize / 2, block.height - 1);
-
-            if (context.getImageData(middleX, middleY, 1, 1).data[3] > 0) {
-                squares.push(`${Math.round((block.x + x) / gridSize)},${Math.round((block.y + y) / gridSize)}`);
-            }
-        }
-    }
-
-    return squares;
-}
-
-/* Revealed parts of the map arrived from the DM (players). */
-export function showBlocks(received) {
-    for (const block of received) {
-        // Safety net: never replace a newer picture with an older one
-        if ((blocks.get(block.key)?.version ?? -1) > (block.version ?? 0)) {
-            continue;
-        }
-
-        removeBlock(block.key);
-
-        if (!block.data) {
-            renderGrid();
-            continue; // everything in it was hidden again
-        }
-
-        const blob = new Blob([block.data], { type: block.type || "image/webp" });
-        const url = URL.createObjectURL(blob);
-        const wrapper = element("div", "map-block");
-        const image = element("img");
-
-        image.src = url;
-        image.alt = "";
-        image.draggable = false;
-
-        wrapper.style.left = `${block.x}px`;
-        wrapper.style.top = `${block.y}px`;
-        wrapper.style.width = `${block.width}px`;
-        wrapper.style.height = `${block.height}px`;
-        wrapper.append(image);
-
-        mapLayer.appendChild(wrapper);
-
-        const entry = { element: wrapper, url, version: block.version ?? 0, squares: [] };
-
-        blocks.set(block.key, entry);
-
-        // The grid is only drawn over revealed squares
-        squaresInPicture(block, blob).then(squares => {
-            if (blocks.get(block.key) === entry) {
-                entry.squares = squares;
-                renderGrid();
-            }
-        });
-    }
-
-    renderGrid();
-}
-
-/* Removes whatever map is shown (leaving a room, or before the DM sends a fresh copy). */
+/* Empties the board (leaving a room, or before the DM sends a fresh copy). */
 export function clearMap() {
-    for (const key of [...blocks.keys()]) {
-        removeBlock(key);
-    }
-
-    if (dmImageUrl) {
-        URL.revokeObjectURL(dmImageUrl);
-        dmImageUrl = null;
-    }
-
-    mapLayer.replaceChildren();
-    fogCanvas.width = 0;
+    cancelToolGesture();
     world.classList.remove("dm");
-    world.style.width = "0px";
-    world.style.height = "0px";
 
     renderDrawings([]);
     renderEnemies({});
-    renderDoors([]);
+    renderOthers({});
+    renderAreas([]);
     renderNoteMarkers([]);
+    pingLayer.replaceChildren();
     hideRuler();
 
-    mapSize = null;
-    minZoom = PLAYER_MIN_ZOOM;
     canEditEnemies = false;
-
-    renderGrid();
 }
 
 /*
@@ -946,7 +830,10 @@ export function clearMap() {
  * =========================================================
  */
 
+/* Adds a line (or replaces it: players get their own lines back from the DM). */
 export function addStroke(stroke) {
+    removeStrokes([stroke.id]);
+
     const path = document.createElementNS(SVG, "path");
 
     path.setAttribute("d", pathData(stroke.points));
@@ -980,42 +867,46 @@ export function renderDrawings(list) {
 
 const GRID_PREFERENCE_KEY = "spellMap:showGrid";
 
+// The part of the board that has grid lines now
+let gridArea = null;
+
 /*
  * The grid is drawn as lines that are always exactly one screen pixel wide,
  * whatever the zoom (a scaled-up pattern can end up between pixels and vanish).
- * The DM gets it over the whole map; players only around the squares they can see.
+ * The board has no edges, so there are lines for what's on screen and one screen
+ * around it, drawn again when the view gets past that (or always, with `force`).
  */
-function renderGrid() {
+function renderGrid(force = false) {
     const g = gridSize;
+    const width = viewport.clientWidth / view.scale;
+    const height = viewport.clientHeight / view.scale;
+    const left = -view.x / view.scale;
+    const top = -view.y / view.scale;
+
+    const covered = gridArea && gridArea.scale === view.scale &&
+        left >= gridArea.left && top >= gridArea.top &&
+        left + width <= gridArea.right && top + height <= gridArea.bottom;
+
+    if (covered && !force) {
+        return;
+    }
+
+    gridArea = {
+        scale: view.scale,
+        left: Math.floor((left - width) / g) * g,
+        top: Math.floor((top - height) / g) * g,
+        right: Math.ceil((left + width * 2) / g) * g,
+        bottom: Math.ceil((top + height * 2) / g) * g
+    };
+
     let path = "";
 
-    if (mapSize) {
-        const columns = Math.ceil(mapSize.width / g);
-        const rows = Math.ceil(mapSize.height / g);
+    for (let x = gridArea.left; x <= gridArea.right; x += g) {
+        path += `M${x} ${gridArea.top}V${gridArea.bottom}`;
+    }
 
-        for (let x = 0; x <= columns; x++) {
-            path += `M${x * g} 0V${rows * g}`;
-        }
-
-        for (let y = 0; y <= rows; y++) {
-            path += `M0 ${y * g}H${columns * g}`;
-        }
-    } else {
-        // Each edge once, so shared edges aren't drawn twice (and darker)
-        const squares = new Set([...blocks.values()].flatMap(block => block.squares));
-        const edges = new Set();
-
-        for (const square of squares) {
-            const [x, y] = square.split(",").map(Number);
-
-            edges.add(`h${x},${y}`).add(`h${x},${y + 1}`).add(`v${x},${y}`).add(`v${x + 1},${y}`);
-        }
-
-        for (const edge of edges) {
-            const [x, y] = edge.slice(1).split(",").map(Number);
-
-            path += edge[0] === "h" ? `M${x * g} ${y * g}h${g}` : `M${x * g} ${y * g}v${g}`;
-        }
+    for (let y = gridArea.top; y <= gridArea.bottom; y += g) {
+        path += `M${gridArea.left} ${y}H${gridArea.right}`;
     }
 
     gridPath.setAttribute("d", path);
@@ -1076,7 +967,7 @@ function createToken(id, kind) {
 
     token.dataset.id = id;
     token.dataset.kind = kind;
-    token.append(icon, element("span", "token-name"));
+    token.append(icon, element("span", "token-glyph", "!"), element("span", "token-name"));
 
     if (kind === "player") {
         token.style.setProperty("--token-color", colorFor(id));
@@ -1105,6 +996,7 @@ function syncTokens(kind, entries, update) {
         const token = tokens.get(key) ?? createToken(id, kind);
 
         tokens.set(key, token);
+        token.classList.toggle("active-turn", key === activeTokenKey);
         update(token, entry);
 
         // Don't yank a token out from under the pointer while it's being dragged here
@@ -1153,6 +1045,41 @@ export function renderEnemies(enemies) {
     });
 }
 
+/*
+ * Allies and events: { [id]: { name, type: "ally" | "event", token: { x, y } | null, hidden } }.
+ * Only the ones with a token show up. The DM also gets a × on each to take the token off the map.
+ */
+export function renderOthers(others) {
+    const placed = Object.fromEntries(
+        Object.entries(others)
+            .filter(([, other]) => other.token)
+            .map(([id, other]) => [id, { ...other, ...other.token }])
+    );
+
+    syncTokens("other", placed, (token, other) => {
+        token.querySelector(".token-name").textContent = other.name;
+        token.title = other.name;
+        token.dataset.type = other.type;
+        token.classList.toggle("secret", Boolean(other.hidden));
+
+        if (canEditEnemies) {
+            const remove = token.querySelector(".token-remove") ?? token.appendChild(element("button", "token-remove", "×"));
+
+            remove.title = `Take ${other.name} off the map`;
+            remove.setAttribute("aria-label", remove.title);
+        }
+    });
+}
+
+/* DM: highlights the token whose turn it is (key like "enemy:<id>"), or none. */
+export function setActiveToken(key) {
+    activeTokenKey = key;
+
+    for (const [tokenKey, token] of tokens) {
+        token.classList.toggle("active-turn", tokenKey === key);
+    }
+}
+
 export function tokenColor(id) {
     return colorFor(id);
 }
@@ -1173,13 +1100,10 @@ export function initMapView(handlers) {
     applyView();
 
     new ResizeObserver(() => {
-        if (mapSize) {
-            minZoom = fitScale() / 2;
-
-            // The map was loaded while this tab had no size (e.g. hidden): fit it now
-            if (!(view.scale > 0)) {
-                fitMap();
-            }
+        if (waitingToFit) {
+            fitView(waitingToFit);
+        } else {
+            renderGrid();
         }
     }).observe(viewport);
 }
