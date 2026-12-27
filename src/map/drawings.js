@@ -15,7 +15,7 @@ export const DRAW_COLORS = [
 export const DRAW_STYLES = {
     pen: { name: "Pen", width: 10 },
     marker: { name: "Marker", width: 64 }, // see-through, with a square tip
-    wall: { name: "Wall", width: 40 }      // two edges with a crisscross pattern in between
+    wall: { name: "Wall", width: 88 }      // random hatching (see hatching.js)
 };
 
 export const readStyle = style => Object.hasOwn(DRAW_STYLES, style) ? style : "pen";
@@ -104,7 +104,7 @@ export function markerPath(points, width) {
     }).join("");
 }
 
-function distanceToSegment(px, py, [ax, ay], [bx, by]) {
+export function distanceToSegment(px, py, [ax, ay], [bx, by]) {
     const dx = bx - ax;
     const dy = by - ay;
     const lengthSquared = dx * dx + dy * dy;

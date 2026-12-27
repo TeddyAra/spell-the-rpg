@@ -130,23 +130,13 @@ body.is-dm .player-only {
 }
 
 #drawLayer .strokes-pen,
-#drawLayer .strokes-wall-edge,
-#drawLayer .strokes-wall-inside {
+#drawLayer .strokes-wall {
     fill: none;
 }
 
 /* See-through as a whole: markers on top of each other stay the same */
 #drawLayer .strokes-marker {
     opacity: 0.4;
-}
-
-/* The crisscross pattern in walls */
-#drawLayer pattern rect {
-    fill: var(--map-background);
-}
-
-#drawLayer pattern path {
-    stroke-width: 2.5;
 }
 
 /* =========================================================

@@ -1,5 +1,6 @@
 import { $, clamp, element } from "../dom.js";
-import { DRAW_COLORS, DRAW_STYLES, markerPath, pathData, readStyle, simplify } from "./drawings.js";
+import { DRAW_STYLES, markerPath, pathData, readStyle, simplify } from "./drawings.js";
+import { hatchPatches } from "./hatching.js";
 import { areaFromDrag, areaPath, areaLabel } from "./areas.js";
 import { SIZES, readSize, squaresOf } from "./sizes.js";
 import personIcon from "../../imgs/person.png";
@@ -68,7 +69,7 @@ let canEditEnemies = false;
 let activeTokenKey = null;
 
 const tokens = new Map();  // "player:<id>" / "enemy:<id>" / "other:<id>" → token element
-const strokes = new Map(); // stroke id → its <path>s
+const strokes = new Map(); // stroke id → its parts (see createStroke)
 
 let callbacks = {
     tokenMoved() {},     // (id, x, y)                player token dragged
@@ -842,15 +843,14 @@ export function clearMap() {
  * =========================================================
  */
 
-const WALL_EDGE = 4;     // board pixels
-const WALL_PATTERN = 20; // size of one crossing
+const WALL_LINE_WIDTH = 3; // board pixels
 
 /*
  * Each kind of line has its own layer. The marker's layer is see-through as a
- * whole, so lines on top of each other don't add up. Walls have all their edges
- * below all their insides, so walls that meet join up. Pen lines go on top.
+ * whole, so lines on top of each other don't add up. Walls go over it, and pen
+ * lines on top.
  */
-const strokeLayers = Object.fromEntries(["marker", "wall-edge", "wall-inside", "pen"].map(name => {
+const strokeLayers = Object.fromEntries(["marker", "wall", "pen"].map(name => {
     const layer = document.createElementNS(SVG, "g");
 
     layer.setAttribute("class", `strokes-${name}`);
@@ -859,40 +859,57 @@ const strokeLayers = Object.fromEntries(["marker", "wall-edge", "wall-inside", "
     return [name, layer];
 }));
 
-/* The crisscross pattern in each colour. It's fixed to the board, so it runs on from one wall into the next. */
-function createWallPatterns() {
-    const defs = document.createElementNS(SVG, "defs");
-    const size = WALL_PATTERN;
+/*
+ * All walls of a colour are one <path>, with every patch in it once. Drawn on top
+ * of each other, the lines would get thicker wherever walls overlap.
+ */
+const walls = new Set();     // { color, patches }
+const wallPaths = new Map(); // color → <path>
+const changedWalls = new Set(); // colors to draw again
 
-    defs.append(...DRAW_COLORS.map(color => {
-        const pattern = document.createElementNS(SVG, "pattern");
-        const background = document.createElementNS(SVG, "rect");
-        const lines = document.createElementNS(SVG, "path");
+function drawWalls(color) {
+    if (changedWalls.size === 0) {
+        requestAnimationFrame(() => {
+            for (const changed of changedWalls) {
+                const patches = new Set([...walls].filter(wall => wall.color === changed).flatMap(wall => wall.patches));
 
-        pattern.id = wallPattern(color);
-        pattern.setAttribute("patternUnits", "userSpaceOnUse");
-        pattern.setAttribute("width", size);
-        pattern.setAttribute("height", size);
-        background.setAttribute("width", size);
-        background.setAttribute("height", size);
+                wallPaths.get(changed).setAttribute("d", [...patches].join(""));
+            }
 
-        // Both diagonals, and the tips of the neighbours' ones in the corners
-        lines.setAttribute("d", `M-2 -2L${size + 2} ${size + 2}M${size + 2} -2L-2 ${size + 2}M-2 2L2 -2M${size - 2} ${size + 2}L${size + 2} ${size - 2}M-2 ${size - 2}L2 ${size + 2}M${size - 2} -2L${size + 2} 2`);
-        lines.setAttribute("stroke", color);
-        pattern.append(background, lines);
+            changedWalls.clear();
+        });
+    }
 
-        return pattern;
-    }));
-    drawLayer.prepend(defs);
+    changedWalls.add(color);
 }
 
-function wallPattern(color) {
-    return `wall-${color.slice(1)}`;
+function createWall(color) {
+    const wall = { color, patches: [] };
+
+    walls.add(wall);
+
+    if (!wallPaths.has(color)) {
+        const path = document.createElementNS(SVG, "path");
+
+        path.setAttribute("stroke", color);
+        path.setAttribute("stroke-width", WALL_LINE_WIDTH);
+        strokeLayers.wall.appendChild(path);
+        wallPaths.set(color, path);
+    }
+
+    return {
+        shape(points, width) {
+            wall.patches = hatchPatches(points, width);
+            drawWalls(color);
+        },
+        remove() {
+            walls.delete(wall);
+            drawWalls(color);
+        }
+    };
 }
 
-createWallPatterns();
-
-/* Puts a stroke on the board. Returns its <path>s. */
+/* Puts a stroke on the board. Returns its parts: its <path>, or its share of the walls. */
 function createStroke(stroke) {
     const add = (layer, attributes) => {
         const path = document.createElementNS(SVG, "path");
@@ -915,10 +932,7 @@ function createStroke(stroke) {
             break;
 
         case "wall":
-            paths = [
-                add("wall-edge", { stroke: color, "stroke-width": width }),
-                add("wall-inside", { stroke: `url(#${wallPattern(color)})`, "stroke-width": width - WALL_EDGE * 2 })
-            ];
+            paths = [createWall(color)];
             break;
 
         default:
@@ -930,8 +944,14 @@ function createStroke(stroke) {
     return paths;
 }
 
-/* Brings a stroke's <path>s in line with its points. */
+/* Brings a stroke's parts in line with its points. */
 function shapeStroke(paths, { style, points, width }) {
+    if (readStyle(style) === "wall") {
+        paths.forEach(wall => wall.shape(points, width));
+
+        return;
+    }
+
     const data = readStyle(style) === "marker" ? markerPath(points, width) : pathData(points);
 
     paths.forEach(path => path.setAttribute("d", data));
