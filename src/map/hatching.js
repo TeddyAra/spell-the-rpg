@@ -11,7 +11,7 @@ const PATCH = 42;       // board pixels: the usual size of a patch
 const LINE_SPACING = 8;
 const LINE_GAP = 0.5;     // between the end of a line and the edge of its patch
 const MIN_LENGTH = 5;
-export const MIN_PART = 1.5; // of a line that's cut off or partly erased
+const MIN_PART = 1.5;   // of a line that's cut off at a barrier
 const MIN_REACH = 32;   // with less, a wall would have holes in it
 
 const patches = new Map(); // "column,row" → its lines, [[x, y], [x, y]]
@@ -201,16 +201,17 @@ function cutLine([from, to], barriers, wall) {
 }
 
 /*
- * The lines of a wall along these points, [[x, y], [x, y]] each. Hatching doesn't
+ * The bunches of a wall along these points, each a list of lines ([[x, y], [x, y]]).
+ * Hatching doesn't
  * get past barriers (SegmentIndexes): it stays on the side the wall was drawn on.
  */
-export function hatchLines(points, width, barriers) {
+export function hatchBunches(points, width, barriers) {
     const reach = Math.max(MIN_REACH, width / 2);
     const around = reach + PATCH;
     const cell = value => Math.floor(value / PATCH);
     const wall = new SegmentIndex();
     const found = new Set();
-    const lines = [];
+    const bunches = [];
 
     wall.addLine(points);
 
@@ -225,11 +226,11 @@ export function hatchLines(points, width, barriers) {
         const near = barriers.flatMap(index => index.near(...center, around + PATCH));
 
         if (near.length === 0) {
-            lines.push(...patches.get(key));
+            bunches.push(patches.get(key));
         } else {
             const source = wall.near(...center, around + PATCH);
 
-            lines.push(...patches.get(key).flatMap(line => cutLine(line, near, source)));
+            bunches.push(patches.get(key).flatMap(line => cutLine(line, near, source)));
         }
     };
 
@@ -256,5 +257,5 @@ export function hatchLines(points, width, barriers) {
         }
     }
 
-    return lines;
+    return bunches;
 }

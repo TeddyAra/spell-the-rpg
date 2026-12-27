@@ -11,6 +11,7 @@ import { distanceToSegment } from "./drawings.js";
  */
 
 const MAX_RADIUS = 300;
+const BUNCH_TOUCH = 0.6;    // hatching goes if it's touched by this much of the eraser: just the rim isn't enough
 const WALL_OVERHANG = 50;  // how far hatching can stick out of its wall (board pixels)
 const SAMPLE_SPACING = 6;  // leftovers of a marker line smaller than this don't count
 
@@ -181,21 +182,10 @@ export function cutLine(points, cuts = [], margin = 0) {
     return pieces;
 }
 
-/* What's left of loose lines ([from, to] each), without crumbs shorter than minLength. */
-export function cutSegments(segments, cuts = [], minLength = 0) {
-    return cuts.length === 0 ? segments : segments.flatMap(segment => {
-        const [a, b] = segment;
-        const parts = remainingParts(a, b, cuts, 0);
-
-        if (parts.length === 1 && parts[0][0] === 0 && parts[0][1] === 1) {
-            return [segment];
-        }
-
-        const length = Math.hypot(b[0] - a[0], b[1] - a[1]);
-
-        return parts.filter(([from, to]) => (to - from) * length >= minLength)
-            .map(([from, to]) => [pointAt(a, b, from), pointAt(a, b, to)]);
-    });
+/* What's left of a wall's hatching: like it's drawn, it's erased in whole bunches (lists of lines). */
+export function eraseBunches(bunches, cuts = []) {
+    return cuts.length === 0 ? bunches : bunches.filter(lines => !lines.some(([a, b]) =>
+        cuts.some(({ radius, lines: paths }) => paths.some(path => coveredPart(a, b, path, radius * BUNCH_TOUCH)))));
 }
 
 /* Is there nothing left to see of a marker line? */

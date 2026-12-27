@@ -1356,7 +1356,7 @@ function playerChangedDrawings(change) {
 function playerDrew(playerId, data) {
     const stroke = readStroke(data, playerId);
 
-    if (!stroke || room.game.drawings.some(other => other.id === stroke.id)) {
+    if (!stroke || stroke.style === "wall" || room.game.drawings.some(other => other.id === stroke.id)) {
         return;
     }
 
@@ -1973,6 +1973,12 @@ function enterRoom(code, isHost) {
 
     centeredOnMyToken = false;
     isDM = isHost; // set before the room exists: it renders straight away
+
+    // Walls are the DM's
+    if (!isDM && drawStyle === "wall") {
+        drawStyle = "pen";
+        setDrawStyle(drawStyle);
+    }
 
     // DM-only buttons and panels
     document.body.classList.toggle("is-dm", isHost);

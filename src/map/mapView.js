@@ -1,7 +1,7 @@
 import { $, clamp, element } from "../dom.js";
 import { DRAW_STYLES, markerPath, pathData, readStyle, simplify } from "./drawings.js";
-import { MIN_PART, SegmentIndex, hatchLines, lineData } from "./hatching.js";
-import { cutLine, cutSegments, isMarkerGone } from "./erasing.js";
+import { SegmentIndex, hatchBunches, lineData } from "./hatching.js";
+import { cutLine, eraseBunches, isMarkerGone } from "./erasing.js";
 import { areaFromDrag, areaPath, areaLabel } from "./areas.js";
 import { SIZES, readSize, squaresOf } from "./sizes.js";
 import personIcon from "../../imgs/person.png";
@@ -877,7 +877,7 @@ const strokeLayers = Object.fromEntries(["marker", "wall", "pen"].map(name => {
  * of each other, the lines would get thicker wherever walls overlap. Pen lines
  * stop the hatching: it only shows on the side the wall was drawn on.
  */
-const walls = new Set();        // { color, points, width, cuts, lines, data (null: to be worked out) }
+const walls = new Set();        // { color, points, width, cuts, bunches, data (null: to be worked out) }
 const wallPaths = new Map();    // color → <path>
 const changedWalls = new Set(); // colors to draw again
 const penLines = new Map();     // stroke id → stroke
@@ -907,11 +907,12 @@ function barriersFor(wall) {
     return [barriers, erased];
 }
 
-/* The lines of a wall that are to be seen. */
-function linesOf(wall) {
-    wall.lines ??= cutSegments(hatchLines(wall.points, wall.width, barriersFor(wall)), wall.cuts, MIN_PART);
+/* The hatching of a wall that's to be seen: bunches of lines. */
+function bunchesOf(wall) {
+    wall.bunches ??= eraseBunches(hatchBunches(wall.points, wall.width, barriersFor(wall)), wall.cuts)
+        .filter(lines => lines.length > 0);
 
-    return wall.lines;
+    return wall.bunches;
 }
 
 function drawWalls(color) {
@@ -922,7 +923,7 @@ function drawWalls(color) {
 
                 for (const wall of walls) {
                     if (wall.color === changed) {
-                        wall.data ??= linesOf(wall).map(lineData);
+                        wall.data ??= bunchesOf(wall).flat().map(lineData);
                         wall.data.forEach(line => lines.add(line));
                     }
                 }
@@ -968,7 +969,7 @@ function penLineChanged(points, cutId = null) {
 
     for (const wall of walls) {
         if (!wall.cuts.some(cut => cut.id === cutId) && isNearWall(points, wall)) {
-            wall.lines = null;
+            wall.bunches = null;
             wall.data = null;
             drawWalls(wall.color);
         }
@@ -976,7 +977,7 @@ function penLineChanged(points, cutId = null) {
 }
 
 function createWall(color) {
-    const wall = { color, points: [], width: 0, cuts: [], lines: null, data: null };
+    const wall = { color, points: [], width: 0, cuts: [], bunches: null, data: null };
 
     walls.add(wall);
 
@@ -992,13 +993,13 @@ function createWall(color) {
     return {
         wall,
         shape({ points, width, cuts = [] }) {
-            Object.assign(wall, { points, width, cuts, lines: null, data: null });
+            Object.assign(wall, { points, width, cuts, bunches: null, data: null });
             drawWalls(color);
         },
         /* One more step of the eraser (which is in `cuts` already). */
         cut(cuts, { radius, line }) {
             wall.cuts = cuts;
-            wall.lines &&= cutSegments(wall.lines, [{ radius, lines: [line] }], MIN_PART);
+            wall.bunches &&= eraseBunches(wall.bunches, [{ radius, lines: [line] }]);
             wall.data = null;
             drawWalls(color);
         },
@@ -1183,7 +1184,7 @@ export function goneStrokes(ids) {
                 return isMarkerGone(stroke);
 
             case "wall":
-                return parts.every(({ wall }) => linesOf(wall).length === 0);
+                return parts.every(({ wall }) => bunchesOf(wall).length === 0);
 
             default:
                 // One that still stops the hatching of a wall has to stay (see barriersFor)

@@ -16,7 +16,7 @@ export const DRAW_COLORS = [
 export const DRAW_STYLES = {
     pen: { name: "Pen", width: 10 },
     marker: { name: "Marker", width: 64 }, // see-through, with a square tip
-    wall: { name: "Wall", width: 120 }      // random hatching (see hatching.js)
+    wall: { name: "Wall", width: 120 }     // random hatching (see hatching.js); only the DM can draw these
 };
 
 export const readStyle = style => Object.hasOwn(DRAW_STYLES, style) ? style : "pen";
