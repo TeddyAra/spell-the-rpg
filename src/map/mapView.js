@@ -1,6 +1,7 @@
 import { $, clamp, element } from "../dom.js";
-import { pathData, simplify } from "./drawings.js";
+import { DRAW_COLORS, DRAW_STYLES, markerPath, pathData, readStyle, simplify } from "./drawings.js";
 import { areaFromDrag, areaPath, areaLabel } from "./areas.js";
+import { SIZES, readSize, squaresOf } from "./sizes.js";
 import personIcon from "../../imgs/person.png";
 import enemyIcon from "../../imgs/enemy.png";
 
@@ -26,8 +27,9 @@ const LONG_PRESS_TIME = 550;   // ms to press and hold for a ping
 const LONG_PRESS_SLOP = 8;     // screen pixels the pointer may wander while holding
 const PING_TIME = 2200;        // ms a ping stays on screen
 
-// Drawn lines and the eraser keep the same size on screen at any zoom
-const STROKE_SCREEN_WIDTH = 5;
+const AREA_LINE_WIDTH = 10; // board pixels
+
+// The eraser keeps the same size on screen at any zoom
 const ERASER_SCREEN_RADIUS = 14;
 const STROKE_POINT_SPACING = 3; // screen pixels between recorded points
 const STROKE_TOLERANCE = 0.5;   // screen pixels a finished line may shift when it's simplified
@@ -57,6 +59,7 @@ let gridSize = 128;
 // or null (just move around)
 let tool = null;
 let drawColor = "#ffffff";
+let drawStyle = "pen";
 let areaShape = "circle";
 let areaColor = "#f5c542";
 let canEditEnemies = false;
@@ -65,12 +68,12 @@ let canEditEnemies = false;
 let activeTokenKey = null;
 
 const tokens = new Map();  // "player:<id>" / "enemy:<id>" / "other:<id>" → token element
-const strokes = new Map(); // stroke id → <path>
+const strokes = new Map(); // stroke id → its <path>s
 
 let callbacks = {
     tokenMoved() {},     // (id, x, y)                player token dragged
     enemyMoved() {},     // (id, x, y, done)          DM dragged an enemy
-    enemyPlaced() {},    // (x, y)                    DM clicked with the enemy tool
+    enemyPlaced() {},    // (x, y)                    DM clicked with the enemy tool (the exact spot)
     enemyRemoved() {},   // (id)                      DM clicked an enemy's ×
     allyPlaced() {},     // (x, y)                    DM clicked with the ally tool
     otherMoved() {},     // (id, x, y, done)          DM dragged an ally's or event's token
@@ -79,7 +82,7 @@ let callbacks = {
     pinged() {},         // (x, y)                    someone Alt+clicked or pressed and held
     areaPlaced() {},     // ({ shape, x, y, size, angle, width }) an area template was dragged out
     areaRemoved() {},    // (id)                      the × on an area template was clicked
-    strokeDrawn() {},    // ({ color, width, points }) a line was finished
+    strokeDrawn() {},    // ({ style, color, width, points }) a line was finished
     erased() {},         // (x, y, radius, first)     the eraser was dragged here (first: the drag just started)
     notePlaced() {},     // (x, y)                    DM clicked with the note tool
     noteOpened() {},     // (id)                      DM clicked a note shortcut
@@ -194,6 +197,18 @@ function snapToGrid(value) {
     return Math.floor(value / gridSize) * gridSize + gridSize / 2;
 }
 
+/*
+ * Where the middle of a piece this many squares wide goes to line up with the
+ * grid: the middle of a square, or a corner if it's an even number wide.
+ */
+export function snapPiece(x, y, squares = 1) {
+    const snap = value => squares % 2 ? snapToGrid(value) : Math.round(value / gridSize) * gridSize;
+
+    return { x: snap(x), y: snap(y) };
+}
+
+const tokenSquares = token => squaresOf(token.dataset.size);
+
 function cellAt(point) {
     return { x: Math.floor(point.x / gridSize), y: Math.floor(point.y / gridSize) };
 }
@@ -245,11 +260,6 @@ function grabbableToken(target) {
     return token;
 }
 
-/* How thick a line drawn at this zoom is, in board pixels. */
-function markerWidth() {
-    return Math.round(STROKE_SCREEN_WIDTH / view.scale);
-}
-
 function startTool(event) {
     const point = toMap(event.clientX, event.clientY);
 
@@ -283,7 +293,7 @@ function startTool(event) {
             const preview = document.createElementNS(SVG, "path");
 
             preview.setAttribute("class", "area-shape preview");
-            preview.setAttribute("stroke-width", markerWidth());
+            preview.setAttribute("stroke-width", AREA_LINE_WIDTH);
             preview.style.setProperty("--area-color", areaColor);
             areaLayer.appendChild(preview);
 
@@ -293,7 +303,7 @@ function startTool(event) {
         }
 
         case "enemy":
-            callbacks.enemyPlaced(snapToGrid(point.x), snapToGrid(point.y));
+            callbacks.enemyPlaced(point.x, point.y);
             gesture = null;
             break;
 
@@ -303,15 +313,14 @@ function startTool(event) {
             break;
 
         case "draw": {
-            const preview = document.createElementNS(SVG, "path");
-            const width = markerWidth();
+            const stroke = {
+                style: drawStyle,
+                color: drawColor,
+                width: DRAW_STYLES[drawStyle].width,
+                points: [[Math.round(point.x), Math.round(point.y)]]
+            };
 
-            preview.setAttribute("stroke", drawColor);
-            preview.setAttribute("stroke-width", width);
-            drawLayer.appendChild(preview);
-
-            gesture = { kind: "stroke", points: [[Math.round(point.x), Math.round(point.y)]], width, preview };
-            preview.setAttribute("d", pathData(gesture.points));
+            gesture = { kind: "stroke", stroke, points: stroke.points, preview: createStroke(stroke) };
             break;
         }
 
@@ -496,7 +505,7 @@ viewport.addEventListener("pointermove", event => {
                 }
             }
 
-            gesture.preview.setAttribute("d", pathData(gesture.points));
+            shapeStroke(gesture.preview, gesture.stroke);
             break;
         }
 
@@ -524,8 +533,7 @@ viewport.addEventListener("pointermove", event => {
             let y = position.y - gesture.offsetY;
 
             if (event.shiftKey) {
-                x = snapToGrid(x);
-                y = snapToGrid(y);
+                ({ x, y } = snapPiece(x, y, tokenSquares(gesture.element)));
             }
 
             placeToken(gesture.element, x, y);
@@ -549,7 +557,9 @@ function endTokenDrag(snap) {
     const token = gesture.element;
 
     if (snap) {
-        placeToken(token, snapToGrid(Number(token.dataset.x)), snapToGrid(Number(token.dataset.y)));
+        const { x, y } = snapPiece(Number(token.dataset.x), Number(token.dataset.y), tokenSquares(token));
+
+        placeToken(token, x, y);
     }
 
     token.classList.remove("dragging");
@@ -567,7 +577,7 @@ function cancelToolGesture() {
     }
 
     if (gesture?.kind === "stroke") {
-        gesture.preview.remove();
+        gesture.preview.forEach(path => path.remove());
     }
 
     if (["stroke", "erase"].includes(gesture?.kind)) {
@@ -582,15 +592,15 @@ function endToolGesture() {
         cancelToolGesture();
 
         if (area) {
-            callbacks.areaPlaced({ ...area, width: markerWidth() });
+            callbacks.areaPlaced({ ...area, width: AREA_LINE_WIDTH });
         }
     } else if (gesture?.kind === "ruler") {
         gesture = null; // the measurement stays on screen until the next one
     } else if (gesture?.kind === "stroke") {
-        const { points, width } = gesture;
+        const { stroke } = gesture;
 
         cancelToolGesture();
-        callbacks.strokeDrawn({ color: drawColor, width, points: simplify(points, STROKE_TOLERANCE / view.scale) });
+        callbacks.strokeDrawn({ ...stroke, points: simplify(stroke.points, STROKE_TOLERANCE / view.scale) });
     } else {
         cancelToolGesture();
     }
@@ -688,9 +698,6 @@ export function setAreaStyle(shape, color) {
     areaColor = color;
 }
 
-// Areas from before they had a width of their own: a line drawn at the usual zoom
-const DEFAULT_AREA_WIDTH = STROKE_SCREEN_WIDTH / CENTER_ZOOM;
-
 /* areas: see areas.js. canRemove(area) says who gets a × (shown while the Area tool is in use). */
 export function renderAreas(areas, canRemove = () => false) {
     areaLayer.replaceChildren(...areas.map(area => {
@@ -698,7 +705,7 @@ export function renderAreas(areas, canRemove = () => false) {
 
         path.setAttribute("class", "area-shape");
         path.setAttribute("d", areaPath(area, gridSize));
-        path.setAttribute("stroke-width", area.width ?? DEFAULT_AREA_WIDTH);
+        path.setAttribute("stroke-width", area.width ?? AREA_LINE_WIDTH);
         path.style.setProperty("--area-color", area.color);
 
         return path;
@@ -783,6 +790,11 @@ export function setDrawColor(color) {
     drawColor = color;
 }
 
+/* "pen" | "marker" | "wall" (see drawings.js) */
+export function setDrawStyle(style) {
+    drawStyle = style;
+}
+
 /*
  * =========================================================
  * THE BOARD
@@ -830,23 +842,110 @@ export function clearMap() {
  * =========================================================
  */
 
+const WALL_EDGE = 4;     // board pixels
+const WALL_PATTERN = 20; // size of one crossing
+
+/*
+ * Each kind of line has its own layer. The marker's layer is see-through as a
+ * whole, so lines on top of each other don't add up. Walls have all their edges
+ * below all their insides, so walls that meet join up. Pen lines go on top.
+ */
+const strokeLayers = Object.fromEntries(["marker", "wall-edge", "wall-inside", "pen"].map(name => {
+    const layer = document.createElementNS(SVG, "g");
+
+    layer.setAttribute("class", `strokes-${name}`);
+    drawLayer.appendChild(layer);
+
+    return [name, layer];
+}));
+
+/* The crisscross pattern in each colour. It's fixed to the board, so it runs on from one wall into the next. */
+function createWallPatterns() {
+    const defs = document.createElementNS(SVG, "defs");
+    const size = WALL_PATTERN;
+
+    defs.append(...DRAW_COLORS.map(color => {
+        const pattern = document.createElementNS(SVG, "pattern");
+        const background = document.createElementNS(SVG, "rect");
+        const lines = document.createElementNS(SVG, "path");
+
+        pattern.id = wallPattern(color);
+        pattern.setAttribute("patternUnits", "userSpaceOnUse");
+        pattern.setAttribute("width", size);
+        pattern.setAttribute("height", size);
+        background.setAttribute("width", size);
+        background.setAttribute("height", size);
+
+        // Both diagonals, and the tips of the neighbours' ones in the corners
+        lines.setAttribute("d", `M-2 -2L${size + 2} ${size + 2}M${size + 2} -2L-2 ${size + 2}M-2 2L2 -2M${size - 2} ${size + 2}L${size + 2} ${size - 2}M-2 ${size - 2}L2 ${size + 2}M${size - 2} -2L${size + 2} 2`);
+        lines.setAttribute("stroke", color);
+        pattern.append(background, lines);
+
+        return pattern;
+    }));
+    drawLayer.prepend(defs);
+}
+
+function wallPattern(color) {
+    return `wall-${color.slice(1)}`;
+}
+
+createWallPatterns();
+
+/* Puts a stroke on the board. Returns its <path>s. */
+function createStroke(stroke) {
+    const add = (layer, attributes) => {
+        const path = document.createElementNS(SVG, "path");
+
+        for (const [name, value] of Object.entries(attributes)) {
+            path.setAttribute(name, value);
+        }
+
+        strokeLayers[layer].appendChild(path);
+
+        return path;
+    };
+
+    const { color, width } = stroke;
+    let paths;
+
+    switch (readStyle(stroke.style)) {
+        case "marker":
+            paths = [add("marker", { fill: color })];
+            break;
+
+        case "wall":
+            paths = [
+                add("wall-edge", { stroke: color, "stroke-width": width }),
+                add("wall-inside", { stroke: `url(#${wallPattern(color)})`, "stroke-width": width - WALL_EDGE * 2 })
+            ];
+            break;
+
+        default:
+            paths = [add("pen", { stroke: color, "stroke-width": width })];
+    }
+
+    shapeStroke(paths, stroke);
+
+    return paths;
+}
+
+/* Brings a stroke's <path>s in line with its points. */
+function shapeStroke(paths, { style, points, width }) {
+    const data = readStyle(style) === "marker" ? markerPath(points, width) : pathData(points);
+
+    paths.forEach(path => path.setAttribute("d", data));
+}
+
 /* Adds a line (or replaces it: players get their own lines back from the DM). */
 export function addStroke(stroke) {
     removeStrokes([stroke.id]);
-
-    const path = document.createElementNS(SVG, "path");
-
-    path.setAttribute("d", pathData(stroke.points));
-    path.setAttribute("stroke", stroke.color);
-    path.setAttribute("stroke-width", stroke.width);
-
-    drawLayer.appendChild(path);
-    strokes.set(stroke.id, path);
+    strokes.set(stroke.id, createStroke(stroke));
 }
 
 export function removeStrokes(ids) {
     for (const id of ids) {
-        strokes.get(id)?.remove();
+        strokes.get(id)?.forEach(path => path.remove());
         strokes.delete(id);
     }
 }
@@ -1028,13 +1127,15 @@ export function moveToken(id, x, y) {
     }
 }
 
-/* enemies: { [id]: { x, y, number, name } }. The DM also gets a × to remove each one. */
+/* enemies: { [id]: { x, y, number, name, size } }. The DM also gets a × to remove each one. */
 export function renderEnemies(enemies) {
     syncTokens("enemy", enemies, (token, enemy) => {
         const name = enemy.name || `Enemy ${enemy.number}`;
 
         token.querySelector(".token-name").textContent = name;
         token.title = name;
+        token.dataset.size = readSize(enemy.size);
+        token.style.setProperty("--squares", SIZES[token.dataset.size]);
 
         if (canEditEnemies) {
             const remove = token.querySelector(".token-remove") ?? token.appendChild(element("button", "token-remove", "×"));

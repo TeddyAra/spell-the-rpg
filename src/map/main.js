@@ -11,9 +11,11 @@ import {
     setGridSize,
     setTool,
     setDrawColor,
+    setDrawStyle,
     setAreaStyle,
     showBoard,
     viewCenter,
+    snapPiece,
     clearMap,
     renderEnemies,
     renderOthers,
@@ -31,6 +33,7 @@ import {
 import { DRAW_COLORS, strokeTouches, readStroke } from "./drawings.js";
 import { AREA_SHAPES } from "./areas.js";
 import { renderOverview } from "./overview.js";
+import { readSize, squaresOf } from "./sizes.js";
 import { readCharacterSummary } from "./summary.js";
 import { History } from "./history.js";
 import { loadTemplates, saveTemplate as saveEnemyTemplate, deleteTemplate, mergeTemplates } from "./enemyTemplates.js";
@@ -210,7 +213,7 @@ function listEntry(key, players, enemies, others, initiative) {
     if (kind === "enemy") {
         const enemy = enemies[id];
 
-        return { ...base, name: enemyName(enemy), hp: enemy.hp, maxHp: enemy.maxHp };
+        return { ...base, name: enemyName(enemy), hp: enemy.hp, maxHp: enemy.maxHp, size: readSize(enemy.size) };
     }
 
     const other = others[id];
@@ -350,6 +353,7 @@ const DM_TOOL_KEYS = { a: "area", e: "enemy", l: "ally", n: "note" };
 
 let activeTool = null;
 let drawColor = DRAW_COLORS[0];
+let drawStyle = "pen";
 
 let hintTimer = null;
 
@@ -379,6 +383,13 @@ function selectTool(tool) {
 
     for (const swatch of document.querySelectorAll("#colorSwatches button")) {
         swatch.classList.toggle("selected", tool === "erase" ? swatch.dataset.eraser === "1" : swatch.dataset.color === drawColor);
+    }
+
+    for (const button of document.querySelectorAll("#drawStyles button")) {
+        const selected = tool !== "erase" && button.dataset.style === drawStyle;
+
+        button.classList.toggle("selected", selected);
+        button.setAttribute("aria-pressed", String(selected));
     }
 
     $("drawOptions").classList.toggle("hidden", !drawing);
@@ -429,6 +440,15 @@ function flashHint(text) {
     hintTimer = setTimeout(() => {
         $("mapHint").textContent = hintFor(activeTool);
     }, 3500);
+}
+
+// What to draw with: pen, marker or wall
+for (const button of document.querySelectorAll("#drawStyles button")) {
+    button.addEventListener("click", () => {
+        drawStyle = button.dataset.style;
+        setDrawStyle(drawStyle);
+        selectTool("draw");
+    });
 }
 
 // Colour swatches for the draw tool, and the eraser after them
@@ -619,7 +639,7 @@ function visibleEnemies() {
 
     return Object.fromEntries(
         Object.entries(enemies)
-            .map(([id, enemy]) => [id, { x: enemy.x, y: enemy.y, number: enemy.number, name: enemyName(enemy) }])
+            .map(([id, enemy]) => [id, { x: enemy.x, y: enemy.y, number: enemy.number, name: enemyName(enemy), size: readSize(enemy.size) }])
     );
 }
 
@@ -887,6 +907,16 @@ const listHandlers = {
         }
     },
 
+    resize(id, size) {
+        const enemy = room.game.enemies[id];
+
+        if (enemy) {
+            checkpoint();
+            setEnemySize(enemy, size);
+            piecesChanged();
+        }
+    },
+
     // The star: saves an enemy as a template, or (filled in) forgets that template
     toggleTemplate(id) {
         const enemy = room.game.enemies[id];
@@ -906,7 +936,7 @@ const listHandlers = {
             return;
         }
 
-        const template = saveEnemyTemplate({ name: templateName(enemy), maxHp: enemy.maxHp });
+        const template = saveEnemyTemplate({ name: templateName(enemy), maxHp: enemy.maxHp, size: readSize(enemy.size) });
 
         enemyTemplateId = template.id;
         storageSet(ENEMY_TEMPLATE_KEY, template.id);
@@ -1135,7 +1165,16 @@ $("deleteTemplate").addEventListener("click", () => {
 
 renderTemplateOptions();
 
-function enemyPlaced(x, y) {
+/* Keeps the top left corner in place, so it stays lined up with the grid. */
+function setEnemySize(enemy, size) {
+    const shift = (squaresOf(size) - squaresOf(enemy.size)) * room.game.gridSize / 2;
+
+    enemy.size = size;
+    enemy.x += shift;
+    enemy.y += shift;
+}
+
+function enemyPlaced(pointX, pointY) {
     if (!room) {
         return;
     }
@@ -1143,7 +1182,9 @@ function enemyPlaced(x, y) {
     const enemies = room.game.enemies;
     const number = Math.max(0, ...Object.values(enemies).map(enemy => enemy.number)) + 1;
     const template = loadTemplates().find(other => other.id === enemyTemplateId);
-    const enemy = { x, y, number, name: `Enemy ${number}`, hp: DEFAULT_ENEMY_HP, maxHp: DEFAULT_ENEMY_HP };
+    const size = readSize(template?.size);
+    const { x, y } = snapPiece(pointX, pointY, squaresOf(size));
+    const enemy = { x, y, number, name: `Enemy ${number}`, size, hp: DEFAULT_ENEMY_HP, maxHp: DEFAULT_ENEMY_HP };
 
     // From a template: "Goblin 1", "Goblin 2"... after the highest Goblin already there
     if (template) {

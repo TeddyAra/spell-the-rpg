@@ -125,10 +125,28 @@ body.is-dm .player-only {
 }
 
 #drawLayer path {
-    fill: none;
-
     stroke-linecap: round;
     stroke-linejoin: round;
+}
+
+#drawLayer .strokes-pen,
+#drawLayer .strokes-wall-edge,
+#drawLayer .strokes-wall-inside {
+    fill: none;
+}
+
+/* See-through as a whole: markers on top of each other stay the same */
+#drawLayer .strokes-marker {
+    opacity: 0.4;
+}
+
+/* The crisscross pattern in walls */
+#drawLayer pattern rect {
+    fill: var(--map-background);
+}
+
+#drawLayer pattern path {
+    stroke-width: 2.5;
 }
 
 /* =========================================================
@@ -523,8 +541,9 @@ body.is-dm .player-only {
 .token {
     position: absolute;
 
-    width: 92px;
-    height: 92px;
+    /* --squares: how wide the creature is (see sizes.js) */
+    width: max(56px, 128px * var(--squares, 1) - 36px);
+    height: max(56px, 128px * var(--squares, 1) - 36px);
 
     display: grid;
     place-items: center;
@@ -561,6 +580,19 @@ body.is-dm .player-only {
     --token-color: #8f2231;
 
     border-color: #1c0b0f;
+}
+
+/* Big creatures go under the smaller ones, so those can always be seen and grabbed */
+.token[data-size="large"]:not(.dragging) {
+    z-index: -1;
+}
+
+.token[data-size="huge"]:not(.dragging) {
+    z-index: -2;
+}
+
+.token[data-size="gargantuan"]:not(.dragging) {
+    z-index: -3;
 }
 
 /* Allies are green; events are amber, with a "!" instead of a figure */
@@ -892,6 +924,27 @@ body.is-dm .player-only {
     gap: 6px;
 }
 
+#drawStyles {
+    display: grid;
+    gap: 4px;
+}
+
+#drawStyles button {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+
+    padding: 4px 10px 4px 6px;
+
+    font-size: 13px;
+}
+
+#drawStyles svg {
+    width: 30px;
+    height: 16px;
+}
+
+#drawStyles button.selected,
 #areaOptions button.selected {
     border-color: var(--accent);
     box-shadow: inset 0 0 0 1px var(--accent);
@@ -1468,12 +1521,6 @@ body.panel-open #playersPanel {
     letter-spacing: 0.08em;
 }
 
-.loose-letters {
-    align-self: center;
-
-    font-size: 12px;
-}
-
 /* =========================================================
    LOBBY
    ========================================================= */
@@ -1995,4 +2042,12 @@ button.note-link:hover {
 .rail-button.primary,
 .rail-button.primary:hover {
     color: var(--on-accent);
+}
+
+.enemy-hp-controls .size-label {
+    grid-column: 1 / -1;
+}
+
+.enemy-hp-controls .size-label .modal-input {
+    width: auto;
 }

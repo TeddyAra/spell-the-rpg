@@ -13,7 +13,7 @@ import Peer from "peerjs";
  *     mapName (the board being shown), coordinates,
  *     ...the scene on that board:
  *     gridSize,
- *     enemies: { [id]: { x, y, number, name, hp, maxHp, template? } },
+ *     enemies: { [id]: { x, y, number, name, size, hp, maxHp, template? } },
  *     others: { [id]: { name, type: "ally" | "event", hp, maxHp, token: { x, y } | null, hidden } },
  *     drawings: [{ id, color, width, points, owner }] (see drawings.js), areas: [area] (see areas.js),
  *     turnOrder: ["player:<id>" | "enemy:<id>" | "other:<id>", ...], initiative: { [key]: number },
