@@ -27,7 +27,8 @@ import Peer from "peerjs";
  *
  * Messages
  *   player → DM:  hello { id, name, summary }, summary { summary }, move { id, x, y },
- *                 ping { x, y }, stroke { stroke }, erase { ids } (their own lines)
+ *                 ping { x, y }, stroke { stroke }, erase { ids },
+ *                 cut { ids, cut } (part of those lines was erased, see erasing.js; only their own)
  *   DM → player:  game { game }  (also when the DM switches to another board)
  *                 player { id, player }, move { id, x, y },
  *                 enemies { enemies }   without their health
@@ -35,7 +36,8 @@ import Peer from "peerjs";
  *                 order { order, initiative }   the initiative list (visible entries only)
  *                 areas { areas }       the DM's area templates
  *                 ping { x, y, color, name }
- *                 drawings { drawings }, stroke { stroke }, erase { ids }   from the DM or any player
+ *                 drawings { drawings }, stroke { stroke }, erase { ids }, cut { ids, cut }
+ *                                       from the DM or any player
  */
 
 // Namespaces our room ids on the shared PeerJS server
@@ -117,8 +119,8 @@ export class Room {
      *            saveFailed()              DM: the browser didn't store the game
      *            boardReset()              player: forget the board (a fresh copy follows)
      *            dmMessage(message)        player: enemies / others / order / areas / drawings /
-     *                                      stroke / erase / ping from the DM
-     *            playerMessage(connection, message)   DM: a ping / stroke / erase from a player }
+     *                                      stroke / erase / cut / ping from the DM
+     *            playerMessage(connection, message)   DM: a ping / stroke / erase / cut from a player }
      *          kind is "connecting", "connected" or "error"
      */
     constructor({ code, isHost, me, spawn, events }) {
@@ -326,6 +328,7 @@ export class Room {
             case "ping":
             case "stroke":
             case "erase":
+            case "cut":
                 if (connection.playerId) {
                     this.events.playerMessage(connection, message);
                 }
@@ -487,6 +490,7 @@ export class Room {
             case "drawings":
             case "stroke":
             case "erase":
+            case "cut":
             case "ping":
                 this.events.dmMessage(message);
                 break;

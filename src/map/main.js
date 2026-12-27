@@ -23,6 +23,8 @@ import {
     renderDrawings,
     addStroke,
     removeStrokes,
+    cutStrokes,
+    goneStrokes,
     renderNoteMarkers,
     setNoteMarkersVisible,
     areNoteMarkersVisible,
@@ -30,7 +32,8 @@ import {
     showPing,
     tokenColor
 } from "./mapView.js";
-import { DRAW_COLORS, strokeTouches, readStroke } from "./drawings.js";
+import { DRAW_COLORS, readStroke } from "./drawings.js";
+import { readCut, strokeTouches, withCut } from "./erasing.js";
 import { AREA_SHAPES } from "./areas.js";
 import { renderOverview } from "./overview.js";
 import { readSize, squaresOf } from "./sizes.js";
@@ -359,7 +362,7 @@ let hintTimer = null;
 
 function hintFor(tool) {
     if (tool === "erase") {
-        return isDM ? "Drag over lines to erase them" : "Drag over your own lines to erase them";
+        return isDM ? "Drag to rub out parts of drawings · Undo brings them back" : "Drag to rub out parts of your own drawings";
     }
 
     return HINTS[tool ?? "none"];
@@ -373,26 +376,23 @@ function selectTool(tool) {
     activeTool = tool;
     setTool(tool);
 
-    // The eraser lives in the Draw options, so Draw stays lit while erasing
-    const drawing = tool === "draw" || tool === "erase";
-
     // (Move is the button without a tool)
     for (const button of document.querySelectorAll("#toolRail [data-tool]")) {
-        button.classList.toggle("primary", button.dataset.tool === (tool ?? "") || (button.dataset.tool === "draw" && drawing));
+        button.classList.toggle("primary", button.dataset.tool === (tool ?? ""));
     }
 
     for (const swatch of document.querySelectorAll("#colorSwatches button")) {
-        swatch.classList.toggle("selected", tool === "erase" ? swatch.dataset.eraser === "1" : swatch.dataset.color === drawColor);
+        swatch.classList.toggle("selected", swatch.dataset.color === drawColor);
     }
 
     for (const button of document.querySelectorAll("#drawStyles button")) {
-        const selected = tool !== "erase" && button.dataset.style === drawStyle;
+        const selected = button.dataset.style === drawStyle;
 
         button.classList.toggle("selected", selected);
         button.setAttribute("aria-pressed", String(selected));
     }
 
-    $("drawOptions").classList.toggle("hidden", !drawing);
+    $("drawOptions").classList.toggle("hidden", tool !== "draw");
     $("enemyOptions").classList.toggle("hidden", tool !== "enemy");
     $("areaOptions").classList.toggle("hidden", tool !== "area");
     placeToolOptions();
@@ -427,9 +427,7 @@ window.addEventListener("resize", placeToolOptions);
 
 /* Tool buttons (and their shortcut keys) switch a tool on, or back off. */
 function toggleTool(tool) {
-    const active = tool === activeTool || (tool === "draw" && activeTool === "erase");
-
-    selectTool(active ? null : tool);
+    selectTool(tool === activeTool ? null : tool);
 }
 
 /* Shows a message where the hints go for a moment. */
@@ -451,7 +449,7 @@ for (const button of document.querySelectorAll("#drawStyles button")) {
     });
 }
 
-// Colour swatches for the draw tool, and the eraser after them
+// Colour swatches for the draw tool
 for (const color of DRAW_COLORS) {
     const swatch = document.createElement("button");
 
@@ -469,15 +467,6 @@ for (const color of DRAW_COLORS) {
 
     $("colorSwatches").appendChild(swatch);
 }
-
-const eraser = document.createElement("button");
-
-eraser.className = "color-swatch eraser-swatch";
-eraser.dataset.eraser = "1";
-eraser.title = "Eraser (X)";
-eraser.setAttribute("aria-label", "Eraser");
-eraser.addEventListener("click", () => selectTool("erase"));
-$("colorSwatches").appendChild(eraser);
 
 for (const button of document.querySelectorAll("#toolRail [data-tool]")) {
     button.addEventListener("click", () => toggleTool(button.dataset.tool || null));
@@ -1273,26 +1262,39 @@ function strokeDrawn(line) {
 
 // One erasing drag is one step to undo; taken when it first erases something
 let eraseSnapshot = null;
+let eraseId = null;          // of this drag
+const erasedIds = new Set(); // the lines it touched
 
-/* The eraser removes what it touches: any drawing for the DM, their own lines for players. */
-function erased(x, y, radius, first) {
+/* These drawings, with a cut in some of them. */
+const cutDrawings = (drawings, ids, cut) => drawings.map(stroke => ids.includes(stroke.id) ? withCut(stroke, cut) : stroke);
+
+/* The eraser rubs out what it touches: any drawing for the DM, their own lines for players. */
+function erased(step, first) {
     if (!room) {
         return;
     }
 
-    if (!isDM) {
-        eraseOwn(stroke => strokeTouches(stroke, x, y, radius));
+    if (first) {
+        eraseId = newId();
+        eraseSnapshot = isDM ? captureScene() : null;
+        erasedIds.clear();
+    }
 
+    const cut = { id: eraseId, ...step };
+    const drawings = isDM ? room.game.drawings : shownDrawings.filter(stroke => strokeOwner(stroke) === myId);
+    const ids = drawings.filter(stroke => strokeTouches(stroke, cut)).map(stroke => stroke.id);
+
+    if (ids.length === 0 || (!isDM && !canReachDM())) {
         return;
     }
 
-    if (first) {
-        eraseSnapshot = captureScene();
-    }
+    ids.forEach(id => erasedIds.add(id));
 
-    const hit = room.game.drawings.filter(stroke => strokeTouches(stroke, x, y, radius)).map(stroke => stroke.id);
+    if (!isDM) {
+        shownDrawings = cutDrawings(shownDrawings, ids, cut);
+        cutStrokes(shownDrawings.filter(stroke => ids.includes(stroke.id)), cut);
+        room.sendToHost({ type: "cut", ids, cut });
 
-    if (hit.length === 0) {
         return;
     }
 
@@ -1301,13 +1303,35 @@ function erased(x, y, radius, first) {
         eraseSnapshot = null;
     }
 
-    room.game.drawings = room.game.drawings.filter(stroke => !hit.includes(stroke.id));
-    removeStrokes(hit);
-    room.sendToPlayers({ type: "erase", ids: hit });
+    room.game.drawings = cutDrawings(room.game.drawings, ids, cut);
+    cutStrokes(room.game.drawings.filter(stroke => ids.includes(stroke.id)), cut);
+    room.sendToPlayers({ type: "cut", ids, cut });
     room.save();
 }
 
-/* Players: erases your own lines that match. */
+/* The eraser was let go: lines with nothing left of them can go. */
+function eraseEnded() {
+    const ids = room ? goneStrokes([...erasedIds]) : [];
+
+    erasedIds.clear();
+
+    if (ids.length === 0) {
+        return;
+    }
+
+    if (!isDM) {
+        eraseOwn(stroke => ids.includes(stroke.id));
+
+        return;
+    }
+
+    room.game.drawings = room.game.drawings.filter(stroke => !ids.includes(stroke.id));
+    removeStrokes(ids);
+    room.sendToPlayers({ type: "erase", ids });
+    room.save();
+}
+
+/* Players: removes your own lines that match. */
 function eraseOwn(matches) {
     const ids = shownDrawings.filter(stroke => strokeOwner(stroke) === myId && matches(stroke)).map(stroke => stroke.id);
 
@@ -1349,6 +1373,21 @@ function playerErased(playerId, data) {
     playerChangedDrawings(drawings => drawings.filter(stroke => !theirs(stroke)));
     removeStrokes(ids);
     room.sendToPlayers({ type: "erase", ids });
+}
+
+/* DM: a player rubbed out a bit of their own lines. */
+function playerCut(playerId, data, list) {
+    const cut = readCut(data);
+    const wanted = new Set(Array.isArray(list) ? list : []);
+    const ids = room.game.drawings.filter(stroke => wanted.has(stroke.id) && strokeOwner(stroke) === playerId).map(stroke => stroke.id);
+
+    if (!cut || ids.length === 0) {
+        return;
+    }
+
+    playerChangedDrawings(drawings => cutDrawings(drawings, ids, cut));
+    cutStrokes(room.game.drawings.filter(stroke => ids.includes(stroke.id)), cut);
+    room.sendToPlayers({ type: "cut", ids, cut });
 }
 
 $("clearDrawings").addEventListener("click", () => {
@@ -1491,6 +1530,8 @@ function playerMessage(connection, message) {
         playerDrew(connection.playerId, message.stroke);
     } else if (message.type === "erase") {
         playerErased(connection.playerId, message.ids);
+    } else if (message.type === "cut") {
+        playerCut(connection.playerId, message.cut, message.ids);
     } else if (message.type === "ping") {
         playerPinged(connection, player, message);
     }
@@ -1551,6 +1592,15 @@ function dmMessage(message) {
             shownDrawings = shownDrawings.filter(stroke => !message.ids.includes(stroke.id));
             removeStrokes(message.ids);
             break;
+
+        case "cut": {
+            // (Your own come back from the DM too: only what's new here changes)
+            const before = new Set(shownDrawings);
+
+            shownDrawings = cutDrawings(shownDrawings, message.ids, message.cut);
+            cutStrokes(shownDrawings.filter(stroke => !before.has(stroke)), message.cut);
+            break;
+        }
 
         case "ping":
             if (Number.isFinite(message.x) && Number.isFinite(message.y)) {
@@ -1881,6 +1931,7 @@ initMapView({
     areaRemoved,
     strokeDrawn,
     erased,
+    eraseEnded,
     notePlaced,
     noteOpened,
     noteRemoved

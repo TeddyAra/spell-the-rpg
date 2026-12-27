@@ -11,7 +11,7 @@ const PATCH = 42;       // board pixels: the usual size of a patch
 const LINE_SPACING = 8;
 const LINE_GAP = 0.5;     // between the end of a line and the edge of its patch
 const MIN_LENGTH = 5;
-const MIN_PART = 1.5;   // of a line that's cut off at a barrier
+export const MIN_PART = 1.5; // of a line that's cut off or partly erased
 const MIN_REACH = 32;   // with less, a wall would have holes in it
 
 const patches = new Map(); // "column,row" → its lines, [[x, y], [x, y]]
@@ -173,7 +173,8 @@ function closestPoint([x, y], segments) {
     return closest;
 }
 
-const lineData = ([ax, ay], [bx, by]) => `M${ax.toFixed(1)} ${ay.toFixed(1)}L${bx.toFixed(1)} ${by.toFixed(1)}`;
+/* SVG path data for one line of a wall. */
+export const lineData = ([[ax, ay], [bx, by]]) => `M${ax.toFixed(1)} ${ay.toFixed(1)}L${bx.toFixed(1)} ${by.toFixed(1)}`;
 
 /* The parts of one hatching line on the same side of every barrier as the wall. */
 function cutLine([from, to], barriers, wall) {
@@ -192,7 +193,7 @@ function cutLine([from, to], barriers, wall) {
         const source = closestPoint(middle, wall);
 
         if (!barriers.some(barrier => crossing(middle, source, barrier) !== null)) {
-            parts.push(lineData(at(ends[i - 1]), at(ends[i])));
+            parts.push([at(ends[i - 1]), at(ends[i])]);
         }
     }
 
@@ -200,8 +201,8 @@ function cutLine([from, to], barriers, wall) {
 }
 
 /*
- * The lines of a wall along these points, each as SVG path data. Hatching doesn't
- * get past barriers (a SegmentIndex): it stays on the side the wall was drawn on.
+ * The lines of a wall along these points, [[x, y], [x, y]] each. Hatching doesn't
+ * get past barriers (SegmentIndexes): it stays on the side the wall was drawn on.
  */
 export function hatchLines(points, width, barriers) {
     const reach = Math.max(MIN_REACH, width / 2);
@@ -221,10 +222,10 @@ export function hatchLines(points, width, barriers) {
         }
 
         const center = centerOf(column, row);
-        const near = barriers.near(...center, around + PATCH);
+        const near = barriers.flatMap(index => index.near(...center, around + PATCH));
 
         if (near.length === 0) {
-            lines.push(...patches.get(key).map(line => lineData(...line)));
+            lines.push(...patches.get(key));
         } else {
             const source = wall.near(...center, around + PATCH);
 

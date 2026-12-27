@@ -1,14 +1,15 @@
 /*
  * Drawings on the board: freehand strokes in board pixels, by anyone in the room.
- * stroke: { id, style, color, width, points: [[x, y], ...], owner }
+ * stroke: { id, style, color, width, points: [[x, y], ...], owner, cuts }
  *   style  a key of DRAW_STYLES (older saves have none: those are the pen's)
  *   owner  "dm" or a player's id (older saves have none: those are the DM's).
  *          Players can only erase their own; the DM can erase everything.
+ *   cuts   where it was rubbed out, if it was (see erasing.js)
  */
 
 export const DRAW_COLORS = [
     "#ffffff", "#9aa0ae", "#a9744f", "#e5484d", "#f58a3c", "#f5c542",
-    "#4fbf73", "#2fc7b5", "#34baeb", "#9d7cff", "#f27cc4"
+    "#4fbf73", "#2fc7b5", "#34baeb", "#2f55d4", "#9d7cff", "#f27cc4"
 ];
 
 /* What there is to draw with, and how wide its lines are in board pixels (a square is 128), at any zoom. */
@@ -111,22 +112,4 @@ export function distanceToSegment(px, py, [ax, ay], [bx, by]) {
     const t = lengthSquared ? Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / lengthSquared)) : 0;
 
     return Math.hypot(px - (ax + t * dx), py - (ay + t * dy));
-}
-
-/* Does the eraser (a circle at x, y) touch the stroke? */
-export function strokeTouches(stroke, x, y, radius) {
-    const reach = radius + stroke.width / 2;
-    const points = stroke.points;
-
-    if (points.length === 1) {
-        return Math.hypot(x - points[0][0], y - points[0][1]) <= reach;
-    }
-
-    for (let i = 1; i < points.length; i++) {
-        if (distanceToSegment(x, y, points[i - 1], points[i]) <= reach) {
-            return true;
-        }
-    }
-
-    return false;
 }

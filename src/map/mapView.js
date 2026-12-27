@@ -1,6 +1,7 @@
 import { $, clamp, element } from "../dom.js";
 import { DRAW_STYLES, markerPath, pathData, readStyle, simplify } from "./drawings.js";
-import { SegmentIndex, hatchLines } from "./hatching.js";
+import { MIN_PART, SegmentIndex, hatchLines, lineData } from "./hatching.js";
+import { cutLine, cutSegments, isMarkerGone } from "./erasing.js";
 import { areaFromDrag, areaPath, areaLabel } from "./areas.js";
 import { SIZES, readSize, squaresOf } from "./sizes.js";
 import personIcon from "../../imgs/person.png";
@@ -30,8 +31,9 @@ const PING_TIME = 2200;        // ms a ping stays on screen
 
 const AREA_LINE_WIDTH = 10; // board pixels
 
-// The eraser keeps the same size on screen at any zoom
+// The eraser keeps the same size on screen at any zoom (its cursor in map.css is this big too)
 const ERASER_SCREEN_RADIUS = 14;
+const ERASER_SPACING = 4;       // screen pixels between steps of the eraser
 const STROKE_POINT_SPACING = 3; // screen pixels between recorded points
 const STROKE_TOLERANCE = 0.5;   // screen pixels a finished line may shift when it's simplified
 
@@ -69,7 +71,7 @@ let canEditEnemies = false;
 let activeTokenKey = null;
 
 const tokens = new Map();  // "player:<id>" / "enemy:<id>" / "other:<id>" → token element
-const strokes = new Map(); // stroke id → its parts (see createStroke)
+const strokes = new Map(); // stroke id → { stroke, parts } (see createStroke)
 
 let callbacks = {
     tokenMoved() {},     // (id, x, y)                player token dragged
@@ -84,7 +86,8 @@ let callbacks = {
     areaPlaced() {},     // ({ shape, x, y, size, angle, width }) an area template was dragged out
     areaRemoved() {},    // (id)                      the × on an area template was clicked
     strokeDrawn() {},    // ({ style, color, width, points }) a line was finished
-    erased() {},         // (x, y, radius, first)     the eraser was dragged here (first: the drag just started)
+    erased() {},         // ({ radius, line }, first) the eraser went along a line (first: the drag just started)
+    eraseEnded() {},     // ()                        the eraser was let go
     notePlaced() {},     // (x, y)                    DM clicked with the note tool
     noteOpened() {},     // (id)                      DM clicked a note shortcut
     noteRemoved() {}     // (id)                      DM clicked a note shortcut's ×
@@ -261,6 +264,18 @@ function grabbableToken(target) {
     return token;
 }
 
+/* Erases from where the eraser was to where it is now. */
+function eraseStep(first = false) {
+    const { last, now } = gesture;
+    const round = value => Math.round(value * 10) / 10;
+
+    gesture.last = now;
+    callbacks.erased({
+        radius: round(ERASER_SCREEN_RADIUS / view.scale),
+        line: [last.x, last.y, now.x, now.y].map(round)
+    }, first);
+}
+
 function startTool(event) {
     const point = toMap(event.clientX, event.clientY);
 
@@ -326,8 +341,8 @@ function startTool(event) {
         }
 
         case "erase":
-            gesture = { kind: "erase", last: point };
-            callbacks.erased(point.x, point.y, ERASER_SCREEN_RADIUS / view.scale, true);
+            gesture = { kind: "erase", last: point, now: point };
+            eraseStep(true);
             break;
 
         default:
@@ -510,23 +525,13 @@ viewport.addEventListener("pointermove", event => {
             break;
         }
 
-        case "erase": {
-            // Erase along the whole path, not just where pointer events land (a quick swipe skips a lot)
-            const to = point();
-            const radius = ERASER_SCREEN_RADIUS / view.scale;
-            const steps = Math.max(1, Math.ceil(Math.hypot(to.x - gesture.last.x, to.y - gesture.last.y) / (radius / 2)));
+        case "erase":
+            gesture.now = point();
 
-            for (let step = 1; step <= steps; step++) {
-                callbacks.erased(
-                    gesture.last.x + (to.x - gesture.last.x) * step / steps,
-                    gesture.last.y + (to.y - gesture.last.y) * step / steps,
-                    radius
-                );
+            if (Math.hypot(gesture.now.x - gesture.last.x, gesture.now.y - gesture.last.y) * view.scale >= ERASER_SPACING) {
+                eraseStep();
             }
-
-            gesture.last = to;
             break;
-        }
 
         case "token": {
             const position = point();
@@ -579,6 +584,14 @@ function cancelToolGesture() {
 
     if (gesture?.kind === "stroke") {
         gesture.preview.forEach(path => path.remove());
+    }
+
+    if (gesture?.kind === "erase") {
+        if (gesture.now !== gesture.last) {
+            eraseStep();
+        }
+
+        callbacks.eraseEnded();
     }
 
     if (["stroke", "erase"].includes(gesture?.kind)) {
@@ -864,27 +877,53 @@ const strokeLayers = Object.fromEntries(["marker", "wall", "pen"].map(name => {
  * of each other, the lines would get thicker wherever walls overlap. Pen lines
  * stop the hatching: it only shows on the side the wall was drawn on.
  */
-const walls = new Set();        // { color, points, width, lines (null: to be worked out) }
+const walls = new Set();        // { color, points, width, cuts, lines, data (null: to be worked out) }
 const wallPaths = new Map();    // color → <path>
 const changedWalls = new Set(); // colors to draw again
-const penLines = new Map();     // stroke id → points
-let barriers = null;            // the pen lines as a SegmentIndex (null: to be made again)
+const penLines = new Map();     // stroke id → stroke
+let barriers = null;            // what's left of the pen lines, as a SegmentIndex (null: to be made again)
+
+/*
+ * What stops the hatching of a wall. If a pen line was erased together with part of
+ * the wall, it still stops that wall there: erasing shouldn't make hatching come out.
+ */
+function barriersFor(wall) {
+    if (!barriers) {
+        barriers = new SegmentIndex();
+        penLines.forEach(({ points, cuts }) => cutLine(points, cuts).forEach(piece => barriers.addLine(piece)));
+    }
+
+    const wallCuts = new Set(wall.cuts.map(cut => cut.id));
+    const erased = new SegmentIndex();
+
+    for (const { points, cuts = [] } of penLines.values()) {
+        const others = cuts.filter(cut => !wallCuts.has(cut.id));
+
+        if (others.length < cuts.length) {
+            cutLine(points, others).forEach(piece => erased.addLine(piece));
+        }
+    }
+
+    return [barriers, erased];
+}
+
+/* The lines of a wall that are to be seen. */
+function linesOf(wall) {
+    wall.lines ??= cutSegments(hatchLines(wall.points, wall.width, barriersFor(wall)), wall.cuts, MIN_PART);
+
+    return wall.lines;
+}
 
 function drawWalls(color) {
     if (changedWalls.size === 0) {
         requestAnimationFrame(() => {
-            if (!barriers) {
-                barriers = new SegmentIndex();
-                penLines.forEach(points => barriers.addLine(points));
-            }
-
             for (const changed of changedWalls) {
                 const lines = new Set();
 
                 for (const wall of walls) {
                     if (wall.color === changed) {
-                        wall.lines ??= hatchLines(wall.points, wall.width, barriers);
-                        wall.lines.forEach(line => lines.add(line));
+                        wall.data ??= linesOf(wall).map(lineData);
+                        wall.data.forEach(line => lines.add(line));
                     }
                 }
 
@@ -911,25 +950,33 @@ function boundsOf(points) {
     return bounds;
 }
 
-/* A pen line came or went: the walls around it have to be cut again. */
-function penLineChanged(points) {
+/* Is a line through these points close enough to a wall to stop its hatching? */
+function isNearWall(points, wall) {
     const [left, top, right, bottom] = boundsOf(points);
+    const [wallLeft, wallTop, wallRight, wallBottom] = boundsOf(wall.points);
+    const reach = wall.width * 2;
 
+    return left <= wallRight + reach && right >= wallLeft - reach && top <= wallBottom + reach && bottom >= wallTop - reach;
+}
+
+/*
+ * A pen line came, went or was partly erased (cutId): the walls around it have to
+ * be cut again. Not the ones erased at the same time: for those it's still there.
+ */
+function penLineChanged(points, cutId = null) {
     barriers = null;
 
     for (const wall of walls) {
-        const [wallLeft, wallTop, wallRight, wallBottom] = boundsOf(wall.points);
-        const reach = wall.width * 2;
-
-        if (left <= wallRight + reach && right >= wallLeft - reach && top <= wallBottom + reach && bottom >= wallTop - reach) {
+        if (!wall.cuts.some(cut => cut.id === cutId) && isNearWall(points, wall)) {
             wall.lines = null;
+            wall.data = null;
             drawWalls(wall.color);
         }
     }
 }
 
 function createWall(color) {
-    const wall = { color, points: [], width: 0, lines: null };
+    const wall = { color, points: [], width: 0, cuts: [], lines: null, data: null };
 
     walls.add(wall);
 
@@ -943,8 +990,16 @@ function createWall(color) {
     }
 
     return {
-        shape(points, width) {
-            Object.assign(wall, { points, width, lines: null });
+        wall,
+        shape({ points, width, cuts = [] }) {
+            Object.assign(wall, { points, width, cuts, lines: null, data: null });
+            drawWalls(color);
+        },
+        /* One more step of the eraser (which is in `cuts` already). */
+        cut(cuts, { radius, line }) {
+            wall.cuts = cuts;
+            wall.lines &&= cutSegments(wall.lines, [{ radius, lines: [line] }], MIN_PART);
+            wall.data = null;
             drawWalls(color);
         },
         remove() {
@@ -954,7 +1009,68 @@ function createWall(color) {
     };
 }
 
-/* Puts a stroke on the board. Returns its parts: its <path>, or its share of the walls. */
+/* A marker line. What was erased is masked: that can be anywhere in its width. */
+const maskLayer = document.createElementNS(SVG, "defs");
+let maskCount = 0;
+
+drawLayer.appendChild(maskLayer);
+
+function createMarker(color) {
+    const path = document.createElementNS(SVG, "path");
+    let mask = null;
+
+    path.setAttribute("fill", color);
+    strokeLayers.marker.appendChild(path);
+
+    const create = (parent, name, attributes) => {
+        const node = document.createElementNS(SVG, name);
+
+        for (const [attribute, value] of Object.entries(attributes)) {
+            node.setAttribute(attribute, value);
+        }
+
+        return parent.appendChild(node);
+    };
+
+    return {
+        shape({ points, width, cuts = [] }) {
+            path.setAttribute("d", markerPath(points, width));
+
+            if (cuts.length === 0) {
+                return;
+            }
+
+            const [left, top, right, bottom] = boundsOf(points);
+            const area = { x: left - width, y: top - width, width: right - left + width * 2, height: bottom - top + width * 2 };
+
+            if (!mask) {
+                const id = `marker-mask-${++maskCount}`;
+
+                mask = create(maskLayer, "mask", { id, maskUnits: "userSpaceOnUse", ...area });
+                path.setAttribute("mask", `url(#${id})`);
+            }
+
+            // White stays, black goes
+            mask.replaceChildren();
+            create(mask, "rect", { ...area, fill: "#fff" });
+
+            for (const { radius, lines } of cuts) {
+                create(mask, "path", {
+                    d: lines.map(([ax, ay, bx, by]) => pathData(ax === bx && ay === by ? [[ax, ay]] : [[ax, ay], [bx, by]])).join(""),
+                    fill: "none",
+                    stroke: "#000",
+                    "stroke-width": radius * 2
+                });
+            }
+        },
+        remove() {
+            path.remove();
+            mask?.remove();
+        }
+    };
+}
+
+/* Puts a stroke on the board. Returns its parts: its <path>, its marker line or its share of the walls. */
 function createStroke(stroke) {
     const add = (layer, attributes) => {
         const path = document.createElementNS(SVG, "path");
@@ -973,7 +1089,7 @@ function createStroke(stroke) {
 
     switch (readStyle(stroke.style)) {
         case "marker":
-            paths = [add("marker", { fill: color })];
+            paths = [createMarker(color)];
             break;
 
         case "wall":
@@ -990,14 +1106,15 @@ function createStroke(stroke) {
 }
 
 /* Brings a stroke's parts in line with its points. */
-function shapeStroke(paths, { style, points, width }) {
-    if (readStyle(style) === "wall") {
-        paths.forEach(wall => wall.shape(points, width));
+function shapeStroke(paths, stroke) {
+    if (readStyle(stroke.style) !== "pen") {
+        paths.forEach(part => part.shape(stroke));
 
         return;
     }
 
-    const data = readStyle(style) === "marker" ? markerPath(points, width) : pathData(points);
+    // The round ends of what's left stop where the eraser was
+    const data = cutLine(stroke.points, stroke.cuts, stroke.width / 2).map(pathData).join("");
 
     paths.forEach(path => path.setAttribute("d", data));
 }
@@ -1005,26 +1122,75 @@ function shapeStroke(paths, { style, points, width }) {
 /* Adds a line (or replaces it: players get their own lines back from the DM). */
 export function addStroke(stroke) {
     removeStrokes([stroke.id]);
-    strokes.set(stroke.id, createStroke(stroke));
+    strokes.set(stroke.id, { stroke, parts: createStroke(stroke) });
 
     if (readStyle(stroke.style) === "pen") {
-        penLines.set(stroke.id, stroke.points);
+        penLines.set(stroke.id, stroke);
         penLineChanged(stroke.points);
     }
 }
 
 export function removeStrokes(ids) {
     for (const id of ids) {
-        strokes.get(id)?.forEach(path => path.remove());
+        strokes.get(id)?.parts.forEach(part => part.remove());
         strokes.delete(id);
 
         if (penLines.has(id)) {
-            const points = penLines.get(id);
+            const { points } = penLines.get(id);
 
             penLines.delete(id);
             penLineChanged(points);
         }
     }
+}
+
+/* The eraser took a step over these lines, which have the cut in them already. */
+export function cutStrokes(list, cut) {
+    const changed = list.filter(({ id }) => strokes.has(id));
+
+    for (const stroke of changed) {
+        const shown = strokes.get(stroke.id);
+
+        shown.stroke = stroke;
+
+        if (readStyle(stroke.style) === "wall") {
+            shown.parts.forEach(wall => wall.cut(stroke.cuts, cut));
+        } else {
+            shapeStroke(shown.parts, stroke);
+        }
+    }
+
+    // After the walls: those need to know they were erased together with the pen line
+    for (const stroke of changed) {
+        if (penLines.has(stroke.id)) {
+            penLines.set(stroke.id, stroke);
+            penLineChanged(stroke.points, cut.id);
+        }
+    }
+}
+
+/* Which of these lines have been erased completely. */
+export function goneStrokes(ids) {
+    return ids.filter(id => {
+        if (!strokes.has(id)) {
+            return false;
+        }
+
+        const { stroke, parts } = strokes.get(id);
+
+        switch (readStyle(stroke.style)) {
+            case "marker":
+                return isMarkerGone(stroke);
+
+            case "wall":
+                return parts.every(({ wall }) => linesOf(wall).length === 0);
+
+            default:
+                // One that still stops the hatching of a wall has to stay (see barriersFor)
+                return cutLine(stroke.points, stroke.cuts, stroke.width / 2).length === 0 &&
+                    ![...walls].some(wall => isNearWall(stroke.points, wall) && wall.cuts.some(cut => stroke.cuts?.some(other => other.id === cut.id)));
+        }
+    });
 }
 
 export function renderDrawings(list) {
