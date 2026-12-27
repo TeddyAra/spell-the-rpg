@@ -1,6 +1,6 @@
 import { $, clamp, element } from "../dom.js";
 import { DRAW_STYLES, markerPath, pathData, readStyle, simplify } from "./drawings.js";
-import { hatchPatches } from "./hatching.js";
+import { SegmentIndex, hatchLines } from "./hatching.js";
 import { areaFromDrag, areaPath, areaLabel } from "./areas.js";
 import { SIZES, readSize, squaresOf } from "./sizes.js";
 import personIcon from "../../imgs/person.png";
@@ -860,20 +860,35 @@ const strokeLayers = Object.fromEntries(["marker", "wall", "pen"].map(name => {
 }));
 
 /*
- * All walls of a colour are one <path>, with every patch in it once. Drawn on top
- * of each other, the lines would get thicker wherever walls overlap.
+ * All walls of a colour are one <path>, with every line in it once. Drawn on top
+ * of each other, the lines would get thicker wherever walls overlap. Pen lines
+ * stop the hatching: it only shows on the side the wall was drawn on.
  */
-const walls = new Set();     // { color, patches }
-const wallPaths = new Map(); // color → <path>
+const walls = new Set();        // { color, points, width, lines (null: to be worked out) }
+const wallPaths = new Map();    // color → <path>
 const changedWalls = new Set(); // colors to draw again
+const penLines = new Map();     // stroke id → points
+let barriers = null;            // the pen lines as a SegmentIndex (null: to be made again)
 
 function drawWalls(color) {
     if (changedWalls.size === 0) {
         requestAnimationFrame(() => {
-            for (const changed of changedWalls) {
-                const patches = new Set([...walls].filter(wall => wall.color === changed).flatMap(wall => wall.patches));
+            if (!barriers) {
+                barriers = new SegmentIndex();
+                penLines.forEach(points => barriers.addLine(points));
+            }
 
-                wallPaths.get(changed).setAttribute("d", [...patches].join(""));
+            for (const changed of changedWalls) {
+                const lines = new Set();
+
+                for (const wall of walls) {
+                    if (wall.color === changed) {
+                        wall.lines ??= hatchLines(wall.points, wall.width, barriers);
+                        wall.lines.forEach(line => lines.add(line));
+                    }
+                }
+
+                wallPaths.get(changed).setAttribute("d", [...lines].join(""));
             }
 
             changedWalls.clear();
@@ -883,8 +898,38 @@ function drawWalls(color) {
     changedWalls.add(color);
 }
 
+function boundsOf(points) {
+    const bounds = [Infinity, Infinity, -Infinity, -Infinity];
+
+    for (const [x, y] of points) {
+        bounds[0] = Math.min(bounds[0], x);
+        bounds[1] = Math.min(bounds[1], y);
+        bounds[2] = Math.max(bounds[2], x);
+        bounds[3] = Math.max(bounds[3], y);
+    }
+
+    return bounds;
+}
+
+/* A pen line came or went: the walls around it have to be cut again. */
+function penLineChanged(points) {
+    const [left, top, right, bottom] = boundsOf(points);
+
+    barriers = null;
+
+    for (const wall of walls) {
+        const [wallLeft, wallTop, wallRight, wallBottom] = boundsOf(wall.points);
+        const reach = wall.width * 2;
+
+        if (left <= wallRight + reach && right >= wallLeft - reach && top <= wallBottom + reach && bottom >= wallTop - reach) {
+            wall.lines = null;
+            drawWalls(wall.color);
+        }
+    }
+}
+
 function createWall(color) {
-    const wall = { color, patches: [] };
+    const wall = { color, points: [], width: 0, lines: null };
 
     walls.add(wall);
 
@@ -899,7 +944,7 @@ function createWall(color) {
 
     return {
         shape(points, width) {
-            wall.patches = hatchPatches(points, width);
+            Object.assign(wall, { points, width, lines: null });
             drawWalls(color);
         },
         remove() {
@@ -961,12 +1006,24 @@ function shapeStroke(paths, { style, points, width }) {
 export function addStroke(stroke) {
     removeStrokes([stroke.id]);
     strokes.set(stroke.id, createStroke(stroke));
+
+    if (readStyle(stroke.style) === "pen") {
+        penLines.set(stroke.id, stroke.points);
+        penLineChanged(stroke.points);
+    }
 }
 
 export function removeStrokes(ids) {
     for (const id of ids) {
         strokes.get(id)?.forEach(path => path.remove());
         strokes.delete(id);
+
+        if (penLines.has(id)) {
+            const points = penLines.get(id);
+
+            penLines.delete(id);
+            penLineChanged(points);
+        }
     }
 }
 

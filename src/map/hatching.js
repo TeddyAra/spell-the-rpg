@@ -11,9 +11,10 @@ const PATCH = 42;       // board pixels: the usual size of a patch
 const LINE_SPACING = 8;
 const LINE_GAP = 0.5;     // between the end of a line and the edge of its patch
 const MIN_LENGTH = 5;
+const MIN_PART = 1.5;   // of a line that's cut off at a barrier
 const MIN_REACH = 32;   // with less, a wall would have holes in it
 
-const patches = new Map(); // "column,row" → SVG path data
+const patches = new Map(); // "column,row" → its lines, [[x, y], [x, y]]
 
 /* A number from 0 to 1 that looks random, but is always the same for a patch and `salt`. */
 function random(column, row, salt) {
@@ -52,7 +53,7 @@ function drawPatch(column, row) {
     const dx = Math.cos(angle);
     const dy = Math.sin(angle);
     const shift = random(column, row, 4) * LINE_SPACING;
-    let data = "";
+    const lines = [];
 
     for (let index = -6; index <= 6; index++) {
         const offset = index * LINE_SPACING + shift + (random(column, row, 20 + index) - 0.5) * 2;
@@ -81,32 +82,165 @@ function drawPatch(column, row) {
         to -= random(column, row, 60 + index) * 3;
 
         if (to - from >= MIN_LENGTH) {
-            const point = along => `${(x - dy * offset + dx * along).toFixed(1)} ${(y + dx * offset + dy * along).toFixed(1)}`;
+            const point = along => [x - dy * offset + dx * along, y + dx * offset + dy * along];
 
-            data += `M${point(from)}L${point(to)}`;
+            lines.push([point(from), point(to)]);
         }
     }
 
-    return data;
+    return lines;
 }
 
-/* The patches of a wall along these points, each as SVG path data. */
-export function hatchPatches(points, width) {
+const INDEX_CELL = 64; // board pixels
+
+/* Line segments ([[ax, ay], [bx, by]]) that can be looked up by place. */
+export class SegmentIndex {
+    cells = new Map();
+
+    /* The segments of a line through these points. */
+    addLine(points) {
+        for (let i = Math.min(1, points.length - 1); i < points.length; i++) {
+            const segment = [points[Math.max(0, i - 1)], points[i]];
+            const [[ax, ay], [bx, by]] = segment;
+            const steps = Math.max(1, Math.ceil(Math.hypot(bx - ax, by - ay) / INDEX_CELL));
+
+            // In pieces, so a long diagonal line doesn't fill its whole rectangle
+            for (let step = 0; step < steps; step++) {
+                const x = [step, step + 1].map(part => ax + (bx - ax) * part / steps);
+                const y = [step, step + 1].map(part => ay + (by - ay) * part / steps);
+
+                for (const key of this.keys(Math.min(...x), Math.min(...y), Math.max(...x), Math.max(...y))) {
+                    this.cells.has(key) ? this.cells.get(key).add(segment) : this.cells.set(key, new Set([segment]));
+                }
+            }
+        }
+    }
+
+    * keys(left, top, right, bottom) {
+        const cell = value => Math.floor(value / INDEX_CELL);
+
+        for (let column = cell(left); column <= cell(right); column++) {
+            for (let row = cell(top); row <= cell(bottom); row++) {
+                yield `${column},${row}`;
+            }
+        }
+    }
+
+    /* Every segment within `distance` of a point (and maybe a few just outside it). */
+    near(x, y, distance) {
+        const found = new Set();
+
+        for (const key of this.keys(x - distance, y - distance, x + distance, y + distance)) {
+            this.cells.get(key)?.forEach(segment => found.add(segment));
+        }
+
+        return [...found];
+    }
+}
+
+/* How far along a → b (0 to 1) it crosses c → d, or null if it doesn't. */
+function crossing([ax, ay], [bx, by], [[cx, cy], [dx, dy]]) {
+    const cross = (bx - ax) * (dy - cy) - (by - ay) * (dx - cx);
+
+    if (Math.abs(cross) < 1e-9) {
+        return null;
+    }
+
+    const along = ((cx - ax) * (dy - cy) - (cy - ay) * (dx - cx)) / cross;
+    const other = ((cx - ax) * (by - ay) - (cy - ay) * (bx - ax)) / cross;
+
+    // A hair of slack, so nothing slips through where two segments meet
+    return along >= 0 && along <= 1 && other >= -1e-6 && other <= 1 + 1e-6 ? along : null;
+}
+
+/* The point of these segments that's closest to (x, y). */
+function closestPoint([x, y], segments) {
+    let closest = null;
+    let shortest = Infinity;
+
+    for (const [[ax, ay], [bx, by]] of segments) {
+        const lengthSquared = (bx - ax) ** 2 + (by - ay) ** 2;
+        const t = lengthSquared ? Math.max(0, Math.min(1, ((x - ax) * (bx - ax) + (y - ay) * (by - ay)) / lengthSquared)) : 0;
+        const point = [ax + t * (bx - ax), ay + t * (by - ay)];
+        const distance = Math.hypot(x - point[0], y - point[1]);
+
+        if (distance < shortest) {
+            shortest = distance;
+            closest = point;
+        }
+    }
+
+    return closest;
+}
+
+const lineData = ([ax, ay], [bx, by]) => `M${ax.toFixed(1)} ${ay.toFixed(1)}L${bx.toFixed(1)} ${by.toFixed(1)}`;
+
+/* The parts of one hatching line on the same side of every barrier as the wall. */
+function cutLine([from, to], barriers, wall) {
+    const cuts = barriers.map(barrier => crossing(from, to, barrier)).filter(cut => cut !== null);
+    const ends = [0, ...cuts.sort((a, b) => a - b), 1];
+    const length = Math.hypot(to[0] - from[0], to[1] - from[1]);
+    const at = part => [from[0] + (to[0] - from[0]) * part, from[1] + (to[1] - from[1]) * part];
+    const parts = [];
+
+    for (let i = 1; i < ends.length; i++) {
+        if ((ends[i] - ends[i - 1]) * length < MIN_PART) {
+            continue;
+        }
+
+        const middle = at((ends[i - 1] + ends[i]) / 2);
+        const source = closestPoint(middle, wall);
+
+        if (!barriers.some(barrier => crossing(middle, source, barrier) !== null)) {
+            parts.push(lineData(at(ends[i - 1]), at(ends[i])));
+        }
+    }
+
+    return parts;
+}
+
+/*
+ * The lines of a wall along these points, each as SVG path data. Hatching doesn't
+ * get past barriers (a SegmentIndex): it stays on the side the wall was drawn on.
+ */
+export function hatchLines(points, width, barriers) {
     const reach = Math.max(MIN_REACH, width / 2);
-    const found = new Set();
+    const around = reach + PATCH;
     const cell = value => Math.floor(value / PATCH);
+    const wall = new SegmentIndex();
+    const found = new Set();
+    const lines = [];
+
+    wall.addLine(points);
+
+    const addPatch = (column, row) => {
+        const key = `${column},${row}`;
+
+        if (!patches.has(key)) {
+            patches.set(key, drawPatch(column, row));
+        }
+
+        const center = centerOf(column, row);
+        const near = barriers.near(...center, around + PATCH);
+
+        if (near.length === 0) {
+            lines.push(...patches.get(key).map(line => lineData(...line)));
+        } else {
+            const source = wall.near(...center, around + PATCH);
+
+            lines.push(...patches.get(key).flatMap(line => cutLine(line, near, source)));
+        }
+    };
 
     for (let i = 0; i < points.length; i++) {
         const a = points[Math.max(0, i - 1)];
         const b = points[i];
-        const length = Math.hypot(b[0] - a[0], b[1] - a[1]);
-        const steps = Math.max(1, Math.ceil(length / PATCH));
+        const steps = Math.max(1, Math.ceil(Math.hypot(b[0] - a[0], b[1] - a[1]) / PATCH));
 
         // Step by step, so a long diagonal line doesn't look at its whole rectangle
         for (let step = 0; step <= steps; step++) {
             const x = a[0] + (b[0] - a[0]) * step / steps;
             const y = a[1] + (b[1] - a[1]) * step / steps;
-            const around = reach + PATCH;
 
             for (let column = cell(x - around); column <= cell(x + around); column++) {
                 for (let row = cell(y - around); row <= cell(y + around); row++) {
@@ -114,15 +248,12 @@ export function hatchPatches(points, width) {
 
                     if (!found.has(key) && distanceToSegment(...centerOf(column, row), a, b) <= reach) {
                         found.add(key);
-
-                        if (!patches.has(key)) {
-                            patches.set(key, drawPatch(column, row));
-                        }
+                        addPatch(column, row);
                     }
                 }
             }
         }
     }
 
-    return [...found].map(key => patches.get(key));
+    return lines;
 }
